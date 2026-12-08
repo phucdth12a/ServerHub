@@ -9,6 +9,8 @@ import { applyProgress, newTransfer, TransferList, type Transfer } from './Trans
 
 const TEXT_LIMIT = 5 * 1024 * 1024
 const SPLIT_KEY = 'serverhub.localPane'
+/** Last server folder per server, with the default path it was saved against. */
+export const remotePathKey = (serverId: string): string => `serverhub.remotePath.${serverId}`
 
 const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p
 
@@ -41,7 +43,7 @@ export function FileBrowser(props: {
   const lastClicked = useRef<string | null>(null)
 
   const load = useCallback(
-    async (p: string) => {
+    async (p: string): Promise<boolean> => {
       setLoading(true)
       try {
         const res = await api.sftp.list(sid, p)
@@ -50,18 +52,31 @@ export function FileBrowser(props: {
         setEntries(res.entries)
         setSelected(new Set())
         setError('')
+        localStorage.setItem(remotePathKey(props.serverId), JSON.stringify({ path: res.path, base: props.startPath }))
+        return true
       } catch (e) {
         setError(errMsg(e))
         setPathInput(path)
+        return false
       } finally {
         setLoading(false)
       }
     },
-    [sid, path]
+    [sid, path, props.serverId, props.startPath]
   )
 
   useEffect(() => {
-    load(props.startPath)
+    // Reopen this server's last folder. If the default path was changed in the server settings
+    // since then, or the folder is gone, start from the default path.
+    let saved: string | null = null
+    try {
+      const v = JSON.parse(localStorage.getItem(remotePathKey(props.serverId)) ?? 'null') as { path?: string; base?: string } | null
+      if (v?.path && v.base === props.startPath) saved = v.path
+    } catch {
+      /* ignore */
+    }
+    if (saved) load(saved).then((ok) => !ok && load(props.startPath))
+    else load(props.startPath)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid])
 
@@ -123,7 +138,7 @@ export function FileBrowser(props: {
   }
 
   const open = async (entry: RemoteEntry): Promise<void> => {
-    if (entry.type === 'dir') return load(entry.path)
+    if (entry.type === 'dir') return void (await load(entry.path))
     // Logs and big files go to the Logs tab (tail/search) instead of the editor.
     if (/\.log(\.\d+)?$/i.test(entry.name) || entry.size > TEXT_LIMIT) return props.onOpenLog(entry.path)
     try {
@@ -282,6 +297,7 @@ export function FileBrowser(props: {
     <div className={`files-split ${showLocal ? 'with-local' : ''}`}>
     {showLocal && (
       <LocalPane
+        serverId={props.serverId}
         remotePath={path}
         showHidden={showHidden}
         refreshKey={localRefresh}

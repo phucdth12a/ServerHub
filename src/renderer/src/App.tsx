@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ServerProfile } from '@shared/types'
 import { ServerForm } from './components/ServerForm'
 import { Workspace } from './components/Workspace'
+import { remotePathKey } from './components/FileBrowser'
+import { localPathKey } from './components/LocalPane'
 import { api, errMsg } from './lib'
 import { Spinner, useUi } from './ui'
 import { useLang, useT } from './i18n'
@@ -69,6 +71,8 @@ export function App(): React.JSX.Element {
     const ok = await ask({ title: t("Delete server"), message: t('Remove "{name}" from the list? Stored credentials are deleted too.', { name: s.name }), confirmText: t("Delete"), danger: true })
     if (!ok) return
     await api.servers.remove(s.id)
+    localStorage.removeItem(remotePathKey(s.id))
+    localStorage.removeItem(localPathKey(s.id))
     reload()
   }
 

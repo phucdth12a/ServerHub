@@ -7,10 +7,13 @@ import { HeaderCheck, RowCheck, usePaneSelection } from './paneSelection'
 
 export const LOCAL_DRAG = 'application/x-serverhub-local'
 export const REMOTE_DRAG = 'application/x-serverhub-remote'
-const PATH_KEY = 'serverhub.localPath'
+/** Last local folder, remembered per server. The unscoped key is the last one used anywhere (fallback). */
+const LAST_KEY = 'serverhub.localPath'
+export const localPathKey = (serverId: string): string => `serverhub.localPath.${serverId}`
 
 /** Left pane of the Files tab: browse this computer and send files to the server pane. */
 export function LocalPane(props: {
+  serverId: string
   remotePath: string
   showHidden: boolean
   refreshKey: number
@@ -28,6 +31,8 @@ export function LocalPane(props: {
   const [filter, setFilter] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const lastClicked = useRef<string | null>(null)
+  const serverIdRef = useRef(props.serverId)
+  serverIdRef.current = props.serverId
   const onListing = useRef(props.onListing)
   onListing.current = props.onListing
 
@@ -41,7 +46,8 @@ export function LocalPane(props: {
       setPathInput(res.path)
       if (!keepSelection) setSelected(new Set())
       setError('')
-      localStorage.setItem(PATH_KEY, res.path)
+      localStorage.setItem(localPathKey(serverIdRef.current), res.path)
+      localStorage.setItem(LAST_KEY, res.path)
       onListing.current(res)
       return true
     } catch (e) {
@@ -54,12 +60,12 @@ export function LocalPane(props: {
   }, [])
 
   useEffect(() => {
-    // Start in the last folder used; fall back to the home folder if it is gone.
-    const saved = localStorage.getItem(PATH_KEY)
+    // This server's last folder, else the last folder used anywhere, else home.
+    const saved = localStorage.getItem(localPathKey(props.serverId)) ?? localStorage.getItem(LAST_KEY)
     load(saved ?? undefined).then((ok) => {
       if (!ok && saved) load(undefined)
     })
-  }, [load])
+  }, [load, props.serverId])
 
   useEffect(() => {
     if (props.refreshKey && listingRef.current) load(listingRef.current.path, true)
