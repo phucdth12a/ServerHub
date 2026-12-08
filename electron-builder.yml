@@ -1,0 +1,29 @@
+appId: com.serverhub.app
+productName: ServerHub
+directories:
+  buildResources: build
+  output: release/${version}
+files:
+  - out/**/*
+  - package.json
+asarUnpack:
+  - "**/*.node"
+mac:
+  category: public.app-category.developer-tools
+  target: dmg
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+# Lock down the packaged binary so other programs can't run it as plain Node
+# or attach a debugger to read decrypted secrets.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableCookieEncryption: true
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  # Re-sign ad hoc after flipping fuses, otherwise unsigned Apple Silicon builds refuse to launch.
+  resetAdHocDarwinSignature: true
