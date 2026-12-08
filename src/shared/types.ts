@@ -222,13 +222,29 @@ export interface LogSearchResult {
   error?: string
 }
 
+export interface TransferLogEntry {
+  file: string
+  size: number
+  /** Time spent on this file. */
+  ms: number
+  error?: string
+}
+
 export interface TransferProgress {
   transferId: string
+  /** File most recently started (or finished). */
   file: string
   transferred: number
   total: number
+  filesDone?: number
+  filesTotal?: number
+  /** Files being transferred right now. */
+  active?: string[]
+  /** Files finished since the previous event. */
+  log?: TransferLogEntry[]
   done?: boolean
   error?: string
+  cancelled?: boolean
 }
 
 export interface SessionInfo {

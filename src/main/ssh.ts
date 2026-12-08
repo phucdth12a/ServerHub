@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { posix } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper, type Stats } from 'ssh2'
-import type { ExecResult, LogSearchOptions, LogSearchResult, Pm2BatchResult, Pm2Process, RemoteEntry, SessionInfo, TransferProgress } from '../shared/types'
+import type { ExecResult, LogSearchOptions, LogSearchResult, Pm2BatchResult, Pm2Process, RemoteEntry, SessionInfo, TransferLogEntry, TransferProgress } from '../shared/types'
 import { store } from './store'
 
 /** POSIX single-quote escaping for shell arguments. */
@@ -411,37 +411,133 @@ async function walkLocal(root: string): Promise<{ abs: string; rel: string; dir:
   return out
 }
 
+/** Files transferred at the same time. Many small files are bound by round trips, not bandwidth. */
+const PARALLEL_FILES = 8
+const transferTokens = new Map<string, { cancelled: boolean }>()
+
+export function cancelTransfer(transferId: string): void {
+  const t = transferTokens.get(transferId)
+  if (t) t.cancelled = true
+}
+
+interface PoolFile {
+  rel: string
+  size: number
+  run: (step: (transferred: number) => void) => Promise<void>
+}
+
+/**
+ * Run file transfers PARALLEL_FILES at a time (largest first, so a big file doesn't trail at the end),
+ * reporting progress and a per-file log. A failed file is retried once; the rest keep going.
+ */
+async function runPool(s: Session, transferId: string, files: PoolFile[], token: { cancelled: boolean }): Promise<void> {
+  const total = files.reduce((a, f) => a + f.size, 0)
+  const inflight = new Map<string, number>()
+  let doneBytes = 0
+  let filesDone = 0
+  let failed = 0
+  let current = ''
+  let log: TransferLogEntry[] = []
+  let last = 0
+  const emit = (final?: Partial<TransferProgress>): void => {
+    const now = Date.now()
+    if (!final && now - last < 150) return
+    last = now
+    let cur = doneBytes
+    for (const v of inflight.values()) cur += v
+    const out = log
+    log = []
+    send(s, 'transfer:progress', {
+      transferId,
+      file: current,
+      transferred: cur,
+      total,
+      filesDone,
+      filesTotal: files.length,
+      active: [...inflight.keys()],
+      log: out,
+      ...final
+    } satisfies TransferProgress)
+  }
+  emit({})
+  const queue = [...files].sort((a, b) => b.size - a.size)
+  const worker = async (): Promise<void> => {
+    for (let f = queue.shift(); f && !token.cancelled; f = queue.shift()) {
+      const file = f
+      const t0 = Date.now()
+      current = file.rel
+      inflight.set(file.rel, 0)
+      const step = (t: number): void => {
+        inflight.set(file.rel, t)
+        emit()
+      }
+      let error: string | undefined
+      try {
+        await file.run(step)
+      } catch {
+        try {
+          if (!token.cancelled) await file.run(step) // one retry: flaky links drop the odd request
+        } catch (e) {
+          error = (e as Error).message
+        }
+      }
+      inflight.delete(file.rel)
+      if (error) failed++
+      else {
+        doneBytes += file.size
+        filesDone++
+      }
+      log.push({ file: file.rel, size: file.size, ms: Date.now() - t0, error })
+      emit()
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, files.length) }, worker))
+  if (token.cancelled) emit({ done: true, cancelled: true, error: 'Cancelled' })
+  else if (failed) emit({ done: true, error: `${failed} of ${files.length} file(s) failed` })
+  else emit({ done: true, transferred: total })
+}
+
+/** Create folders level by level (parents first), each level in parallel. */
+async function mkdirLevels(mk: (rel: string) => Promise<void>, rels: string[]): Promise<void> {
+  const byDepth = new Map<number, string[]>()
+  for (const r of rels) {
+    const d = r.split('/').length
+    byDepth.set(d, [...(byDepth.get(d) ?? []), r])
+  }
+  for (const d of [...byDepth.keys()].sort((a, b) => a - b)) await Promise.all(byDepth.get(d)!.map(mk))
+}
+
+function failTransfer(s: Session, transferId: string, e: unknown): void {
+  send(s, 'transfer:progress', { transferId, file: '', transferred: 0, total: 0, done: true, error: (e as Error).message } satisfies TransferProgress)
+}
+
 export async function upload(sessionId: string, localPaths: string[], remoteDir: string, transferId: string): Promise<void> {
   const s = get(sessionId)
-  const w = await sftp(s)
-  const items = (await Promise.all(localPaths.map(walkLocal))).flat()
-  const files = items.filter((i) => !i.dir)
-  const total = (await Promise.all(files.map((f) => fsp.stat(f.abs)))).reduce((a, st) => a + st.size, 0)
-  let doneBytes = 0
-  let last = 0
-  const progress = (file: string, extra = 0, final?: Partial<TransferProgress>): void => {
-    const now = Date.now()
-    if (!final && now - last < 100) return
-    last = now
-    send(s, 'transfer:progress', { transferId, file, transferred: doneBytes + extra, total, ...final } satisfies TransferProgress)
-  }
+  const token = { cancelled: false }
+  transferTokens.set(transferId, token)
   try {
-    for (const it of items) {
-      const target = posix.join(remoteDir, it.rel)
-      if (it.dir) {
-        await new Promise<void>((res) => w.mkdir(target, () => res())) // ignore "exists"
-        continue
-      }
-      await new Promise<void>((res, rej) =>
-        w.fastPut(it.abs, target, { step: (t) => progress(it.rel, t) }, (e) => (e ? rej(new Error(`${it.rel}: ${e.message}`)) : res()))
-      )
-      doneBytes += (await fsp.stat(it.abs)).size
-      progress(it.rel)
-    }
-    progress('', 0, { done: true, transferred: total })
+    const w = await sftp(s)
+    const items = (await Promise.all(localPaths.map(walkLocal))).flat()
+    const files = await Promise.all(items.filter((i) => !i.dir).map(async (i) => ({ ...i, size: (await fsp.stat(i.abs)).size })))
+    // "exists" is fine; a real failure shows up on the files inside.
+    await mkdirLevels((rel) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, rel), () => res())), items.filter((i) => i.dir).map((i) => i.rel))
+    await runPool(
+      s,
+      transferId,
+      files.map((f) => ({
+        rel: f.rel,
+        size: f.size,
+        run: (step) =>
+          new Promise<void>((res, rej) =>
+            w.fastPut(f.abs, posix.join(remoteDir, f.rel), { step: (t) => step(t) }, (e) => (e ? rej(new Error(`${f.rel}: ${e.message}`)) : res()))
+          )
+      })),
+      token
+    )
   } catch (e) {
-    progress('', 0, { done: true, error: (e as Error).message })
-    throw e
+    failTransfer(s, transferId, e)
+  } finally {
+    transferTokens.delete(transferId)
   }
 }
 
@@ -474,53 +570,56 @@ function safeName(seg: string): boolean {
 /** Download remote files and folders (recursively) into an existing local folder. */
 export async function downloadTo(sessionId: string, remotePaths: string[], localDir: string, transferId: string): Promise<void> {
   const s = get(sessionId)
-  const w = await sftp(s)
-  const items: { abs: string; rel: string; dir: boolean; size: number }[] = []
-  const walk = async (abs: string, rel: string, depth = 0): Promise<void> => {
-    // Names come from the server: a hostile one could send "../x" or "a/b" to write outside localDir.
-    if (rel.split('/').some((seg) => !safeName(seg))) throw new Error(`Refusing unsafe file name from server: ${JSON.stringify(rel)}`)
-    if (depth > 64) throw new Error(`${abs}: folder nesting too deep (symlink loop?)`)
-    const st = await stat(w, abs)
-    if (!st.isDirectory()) {
-      items.push({ abs, rel, dir: false, size: st.size })
-      return
-    }
-    items.push({ abs, rel, dir: true, size: 0 })
-    const list = await new Promise<{ filename: string }[]>((res, rej) =>
-      w.readdir(abs, (e, l) => (e ? rej(new Error(`${abs}: ${e.message}`)) : res(l)))
-    )
-    for (const it of list) await walk(posix.join(abs, it.filename), `${rel}/${it.filename}`, depth + 1)
-  }
-  let doneBytes = 0
-  let total = 0
-  let last = 0
-  const progress = (file: string, extra = 0, final?: Partial<TransferProgress>): void => {
-    const now = Date.now()
-    if (!final && now - last < 100) return
-    last = now
-    send(s, 'transfer:progress', { transferId, file, transferred: doneBytes + extra, total, ...final } satisfies TransferProgress)
-  }
+  const token = { cancelled: false }
+  transferTokens.set(transferId, token)
   try {
-    for (const p of remotePaths) await walk(p, posix.basename(p))
-    total = items.reduce((a, i) => a + i.size, 0)
-    const root = resolve(localDir)
-    for (const it of items) {
-      const target = join(localDir, ...it.rel.split('/'))
-      if (relative(root, target).startsWith('..') || isAbsolute(relative(root, target))) throw new Error(`Refusing to write outside ${localDir}`)
-      if (it.dir) {
-        await fsp.mkdir(target, { recursive: true })
-        continue
+    const w = await sftp(s)
+    const items: { abs: string; rel: string; dir: boolean; size: number }[] = []
+    const walk = async (abs: string, rel: string, depth = 0): Promise<void> => {
+      // Names come from the server: a hostile one could send "../x" or "a/b" to write outside localDir.
+      if (rel.split('/').some((seg) => !safeName(seg))) throw new Error(`Refusing unsafe file name from server: ${JSON.stringify(rel)}`)
+      if (depth > 64) throw new Error(`${abs}: folder nesting too deep (symlink loop?)`)
+      const st = await stat(w, abs)
+      if (!st.isDirectory()) {
+        items.push({ abs, rel, dir: false, size: st.size })
+        return
       }
-      await new Promise<void>((res, rej) =>
-        w.fastGet(it.abs, target, { step: (t) => progress(it.rel, t) }, (e) => (e ? rej(new Error(`${it.rel}: ${e.message}`)) : res()))
+      items.push({ abs, rel, dir: true, size: 0 })
+      const list = await new Promise<{ filename: string }[]>((res, rej) =>
+        w.readdir(abs, (e, l) => (e ? rej(new Error(`${abs}: ${e.message}`)) : res(l)))
       )
-      doneBytes += it.size
-      progress(it.rel)
+      // Sibling folders are listed in parallel: on a slow link each readdir is a round trip.
+      await Promise.all(list.map((it) => walk(posix.join(abs, it.filename), `${rel}/${it.filename}`, depth + 1)))
     }
-    progress('', 0, { done: true, transferred: total })
+    await Promise.all(remotePaths.map((p) => walk(p, posix.basename(p))))
+    const root = resolve(localDir)
+    const target = (rel: string): string => {
+      const t = join(localDir, ...rel.split('/'))
+      const r = relative(root, t)
+      if (r.startsWith('..') || isAbsolute(r)) throw new Error(`Refusing to write outside ${localDir}`)
+      return t
+    }
+    for (const it of items) target(it.rel) // validate everything before writing anything
+    await mkdirLevels((rel) => fsp.mkdir(target(rel), { recursive: true }).then(() => undefined), items.filter((i) => i.dir).map((i) => i.rel))
+    await runPool(
+      s,
+      transferId,
+      items
+        .filter((i) => !i.dir)
+        .map((f) => ({
+          rel: f.rel,
+          size: f.size,
+          run: (step) =>
+            new Promise<void>((res, rej) =>
+              w.fastGet(f.abs, target(f.rel), { step: (t) => step(t) }, (e) => (e ? rej(new Error(`${f.rel}: ${e.message}`)) : res()))
+            )
+        })),
+      token
+    )
   } catch (e) {
-    progress('', 0, { done: true, error: (e as Error).message })
-    throw e
+    failTransfer(s, transferId, e)
+  } finally {
+    transferTokens.delete(transferId)
   }
 }
 
@@ -859,6 +958,6 @@ export async function uploadTree(
       report(file.rel)
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, tree.files.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, tree.files.length) }, worker))
   report('', true)
 }

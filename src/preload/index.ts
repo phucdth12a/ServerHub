@@ -91,6 +91,7 @@ const api = {
     /** Download files/folders into a local folder without a save dialog. */
     downloadTo: (sid: string, remotePaths: string[], localDir: string): Promise<string> =>
       ipcRenderer.invoke('sftp:downloadTo', sid, remotePaths, localDir),
+    cancelTransfer: (transferId: string): Promise<void> => ipcRenderer.invoke('sftp:cancelTransfer', transferId),
     onProgress: (cb: (p: TransferProgress) => void) => on<[TransferProgress]>('transfer:progress', cb)
   },
 

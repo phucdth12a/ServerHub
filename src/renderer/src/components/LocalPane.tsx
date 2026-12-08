@@ -71,7 +71,7 @@ export function LocalPane(props: {
     return entries.filter((e) => (props.showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)))
   }, [entries, filter, props.showHidden])
   const selectedEntries = entries.filter((e) => selected.has(e.path))
-  const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected)
+  const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected, () => load(listingRef.current?.path, true))
 
   const onRowClick = (e: React.MouseEvent, entry: LocalEntry): void => {
     const next = new Set(e.metaKey || e.ctrlKey ? selected : [])
@@ -130,8 +130,8 @@ export function LocalPane(props: {
         <button className="icon-btn" title={t('Up')} disabled={!listing?.parent} onClick={() => listing?.parent && load(listing.parent)}>
           ↑
         </button>
-        <button className="icon-btn" title={t('Refresh')} onClick={() => load(listing?.path)}>
-          ⟳
+        <button className="btn btn-sm" title={`${t('Reload this folder')} (F5 / ${window.api.platform === 'darwin' ? '⌘R' : 'Ctrl+R'})`} onClick={() => load(listing?.path, true)} disabled={loading}>
+          ⟳ {t('Refresh')}
         </button>
         <button className="icon-btn" title={t('Home folder')} onClick={() => load(undefined)}>
           ⌂

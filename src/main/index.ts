@@ -1,4 +1,4 @@
-import { app, BrowserWindow, session, shell } from 'electron'
+import { app, BrowserWindow, Menu, session, shell } from 'electron'
 import { join } from 'node:path'
 import { registerIpc } from './ipc'
 import { disconnectAllFor } from './ssh'
@@ -45,6 +45,27 @@ function createWindow(): void {
 app.whenReady().then(() => {
   // The app needs no camera, microphone, notifications, etc.
   session.defaultSession.setPermissionRequestHandler((_wc, perm, cb) => cb(perm === 'clipboard-sanitized-write'))
+  // Our own menu: the default one binds ⌘R / Ctrl+R / F5 to "reload the page", which would drop
+  // every SSH session. Those keys now refresh the file pane instead.
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
+      { role: 'fileMenu' },
+      { role: 'editMenu' },
+      {
+        label: 'View',
+        submenu: [
+          ...(app.isPackaged ? [] : [{ role: 'toggleDevTools' as const }, { type: 'separator' as const }]),
+          { role: 'resetZoom' },
+          { role: 'zoomIn' },
+          { role: 'zoomOut' },
+          { type: 'separator' },
+          { role: 'togglefullscreen' }
+        ]
+      },
+      { role: 'windowMenu' }
+    ])
+  )
   registerIpc()
   createWindow()
   app.on('activate', () => {

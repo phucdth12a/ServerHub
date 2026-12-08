@@ -5,7 +5,12 @@ import { useT } from '../i18n'
  * Select-all for a file pane: ⌘A / Ctrl+A selects every visible entry and Esc clears,
  * unless the user is typing in a field. Also provides the checkbox column.
  */
-export function usePaneSelection(visiblePaths: string[], selected: Set<string>, setSelected: Dispatch<SetStateAction<Set<string>>>) {
+export function usePaneSelection(
+  visiblePaths: string[],
+  selected: Set<string>,
+  setSelected: Dispatch<SetStateAction<Set<string>>>,
+  onRefresh?: () => void
+) {
   const allSelected = visiblePaths.length > 0 && visiblePaths.every((p) => selected.has(p))
   const someSelected = !allSelected && visiblePaths.some((p) => selected.has(p))
 
@@ -18,6 +23,12 @@ export function usePaneSelection(visiblePaths: string[], selected: Set<string>, 
     })
 
   const onKeyDown = (e: React.KeyboardEvent): void => {
+    // F5 / ⌘R / Ctrl+R: reload this folder (never the whole app, which would drop the SSH sessions).
+    if (onRefresh && (e.key === 'F5' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r'))) {
+      e.preventDefault()
+      onRefresh()
+      return
+    }
     const el = e.target as HTMLElement
     // Leave text fields alone (⌘A selects their text); checkboxes are fine.
     const typing = el instanceof HTMLInputElement ? !['checkbox', 'radio', 'button'].includes(el.type) : !!el.closest('textarea, select, [contenteditable="true"]')

@@ -728,11 +728,43 @@ textarea.input {
   gap: 6px;
   background: var(--bg-2);
 }
-.transfer {
+.transfers {
+  /* vh, not %: a percentage can't be resolved in the grid's auto row and left a gap below */
+  max-height: 40vh;
+  overflow: auto;
+}
+.transfer-head {
   display: grid;
-  grid-template-columns: 1fr 200px 140px;
+  grid-template-columns: minmax(120px, 1fr) 160px minmax(160px, auto) auto auto;
   gap: 10px;
   align-items: center;
+}
+.transfer-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer.is-done .meter-fill {
+  background: var(--ok, #3fb950);
+}
+.transfer-active {
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-log {
+  margin-top: 6px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .meter {
   height: 6px;

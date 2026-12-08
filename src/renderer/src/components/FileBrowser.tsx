@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ExecResult, LocalListing, Pm2Process, RemoteEntry, Snippet, TransferProgress } from '@shared/types'
+import type { ExecResult, LocalListing, Pm2Process, RemoteEntry, Snippet } from '@shared/types'
 import { api, errMsg, fmtBytes, fmtDate, joinPath, parentPath, stripAnsi } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
 import { LOCAL_DRAG, LocalPane, REMOTE_DRAG } from './LocalPane'
 import { HeaderCheck, RowCheck, usePaneSelection } from './paneSelection'
+import { applyProgress, newTransfer, TransferList, type Transfer } from './Transfers'
 
 const TEXT_LIMIT = 5 * 1024 * 1024
 const SPLIT_KEY = 'serverhub.localPane'
@@ -30,7 +31,7 @@ export function FileBrowser(props: {
   const [filter, setFilter] = useState('')
   const [showHidden, setShowHidden] = useState(true)
   const [editing, setEditing] = useState<{ path: string; content: string; original: string } | null>(null)
-  const [transfers, setTransfers] = useState<Record<string, TransferProgress & { kind: 'up' | 'down'; dir?: string }>>({})
+  const [transfers, setTransfers] = useState<Record<string, Transfer>>({})
   const [afterUpload, setAfterUpload] = useState<string | null>(null)
   const [runOpen, setRunOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
@@ -73,21 +74,27 @@ export function FileBrowser(props: {
         setTransfers((all) => {
           const tt = all[p.transferId]
           if (!tt) return all
-          const next = { ...all, [p.transferId]: { ...tt, ...p } }
+          const next = { ...all, [p.transferId]: applyProgress(tt, p) }
           if (p.done) {
-            if (p.error) toast(t('Transfer failed: {error}', { error: p.error }), 'error')
-            else if (tt.kind === 'up') {
+            if (p.cancelled) toast(t('Transfer cancelled'), 'info')
+            else if (p.error) toast(t('Transfer failed: {error}', { error: p.error }), 'error')
+            if (tt.kind === 'up' && tt.dir === pathRef.current) load(pathRef.current)
+            if (tt.kind === 'down' && tt.dir) setLocalRefresh((n) => n + 1)
+            if (p.error) {
+              // keep failed/cancelled transfers (and their log) on screen until closed
+            } else if (tt.kind === 'up') {
               toast(t("Upload complete"), 'success')
               setAfterUpload(tt.dir ?? null)
-              if (tt.dir === pathRef.current) load(pathRef.current)
             } else if (tt.dir) {
               toast(t('Downloaded to {path}', { path: tt.dir }), 'success')
-              setLocalRefresh((n) => n + 1)
             } else toast(t('Downloaded {file}', { file: p.file }), 'success')
-            setTimeout(() => setTransfers((x) => {
-              const { [p.transferId]: _, ...rest } = x
-              return rest
-            }), 2500)
+            // Successful transfers clear themselves, unless their log is open.
+            if (!p.error)
+              setTimeout(() => setTransfers((x) => {
+                if (!x[p.transferId] || x[p.transferId].showLog) return x
+                const { [p.transferId]: _, ...rest } = x
+                return rest
+              }), 8000)
           }
           return next
         })
@@ -101,7 +108,7 @@ export function FileBrowser(props: {
   }, [entries, filter, showHidden])
 
   const selectedEntries = entries.filter((e) => selected.has(e.path))
-  const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected)
+  const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected, () => load(path))
 
   const onRowClick = (e: React.MouseEvent, entry: RemoteEntry): void => {
     const next = new Set(e.metaKey || e.ctrlKey ? selected : [])
@@ -143,7 +150,7 @@ export function FileBrowser(props: {
     }
     try {
       const id = await api.sftp.upload(sid, localPaths, dir)
-      setTransfers((tt) => ({ ...tt, [id]: { transferId: id, file: '', transferred: 0, total: 0, kind: 'up', dir } }))
+      setTransfers((tt) => ({ ...tt, [id]: newTransfer(id, 'up', { dir }) }))
     } catch (e) {
       toast(errMsg(e), 'error')
     }
@@ -153,7 +160,7 @@ export function FileBrowser(props: {
     for (const e of selectedEntries.filter((x) => x.type !== 'dir')) {
       try {
         const id = await api.sftp.download(sid, e.path)
-        if (id) setTransfers((tt) => ({ ...tt, [id]: { transferId: id, file: e.name, transferred: 0, total: e.size, kind: 'down' } }))
+        if (id) setTransfers((tt) => ({ ...tt, [id]: newTransfer(id, 'down', { file: e.name, total: e.size }) }))
       } catch (err) {
         toast(errMsg(err), 'error')
       }
@@ -176,7 +183,7 @@ export function FileBrowser(props: {
     }
     try {
       const id = await api.sftp.downloadTo(sid, remotePaths, localDir)
-      setTransfers((tt) => ({ ...tt, [id]: { transferId: id, file: '', transferred: 0, total: 0, kind: 'down', dir: localDir } }))
+      setTransfers((tt) => ({ ...tt, [id]: newTransfer(id, 'down', { dir: localDir }) }))
     } catch (e) {
       toast(errMsg(e), 'error')
     }
@@ -305,8 +312,8 @@ export function FileBrowser(props: {
         <button className="icon-btn" title={t("Up")} onClick={() => load(parentPath(path))}>
           ↑
         </button>
-        <button className="icon-btn" title={t("Refresh")} onClick={() => load(path)}>
-          ⟳
+        <button className="btn btn-sm" title={`${t('Reload this folder')} (F5 / ${window.api.platform === 'darwin' ? '⌘R' : 'Ctrl+R'})`} onClick={() => load(path)} disabled={loading}>
+          ⟳ {t('Refresh')}
         </button>
         <form
           className="path-form"
@@ -469,23 +476,16 @@ export function FileBrowser(props: {
       {runOpen && <RunCommandModal sid={sid} serverId={props.serverId} cwd={path} onClose={() => (setRunOpen(false), load(path))} />}
       {dragOver && <div className="drop-hint">{t('Drop to upload into {path}', { path })}</div>}
     </div>
-      {activeTransfers.length > 0 && (
-        <div className="transfers">
-          {activeTransfers.map((tt) => (
-            <div key={tt.transferId} className="transfer">
-              <span>
-                {tt.kind === 'up' ? '⇪' : '⇩'} {tt.done ? (tt.error ? t('Failed') : t('Done')) : tt.file || t('Preparing…')}
-              </span>
-              <div className="meter">
-                <div className={`meter-fill ${tt.error ? 'crit' : ''}`} style={{ width: `${tt.total ? (tt.transferred / tt.total) * 100 : 0}%` }} />
-              </div>
-              <span className="muted small">
-                {fmtBytes(tt.transferred)} / {fmtBytes(tt.total)}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
+      <TransferList
+        transfers={activeTransfers}
+        onToggleLog={(id) => setTransfers((x) => (x[id] ? { ...x, [id]: { ...x[id], showLog: !x[id].showLog } } : x))}
+        onClose={(id) =>
+          setTransfers((x) => {
+            const { [id]: _, ...rest } = x
+            return rest
+          })
+        }
+      />
 
     </div>
   )

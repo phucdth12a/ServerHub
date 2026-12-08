@@ -92,6 +92,7 @@ export function registerIpc(): void {
     return transferId
   })
 
+  ipcMain.handle('sftp:cancelTransfer', (_e, transferId: string) => ssh.cancelTransfer(transferId))
   ipcMain.handle('sftp:downloadTo', async (e, sessionId: string, remotePaths: string[], localDir: string) => {
     const transferId = randomUUID()
     ssh.downloadTo(sessionId, remotePaths, localDir, transferId).catch(() => undefined)

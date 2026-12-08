@@ -386,4 +386,11 @@ export const VI: Record<string, string> = {
   'No files in this folder match "{glob}".': 'Không có file nào trong thư mục khớp "{glob}".',
   'Log file not found.': 'Không tìm thấy file log.',
   'Search logs in folder': 'Tìm log trong thư mục',
+  'Reload this folder': 'Tải lại thư mục này',
+  'Transfer cancelled': 'Đã huỷ chuyển file',
+  'Cancelled': 'Đã huỷ',
+  '{n} files, {size} in {time} · {speed}/s': '{n} file, {size} trong {time} · {speed}/s',
+  '{a}/{b} files': '{a}/{b} file',
+  '{time} left': 'còn {time}',
+  'Log': 'Log',
 }
