@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ServerProfile } from '@shared/types'
 import { ServerForm } from './components/ServerForm'
+import { ImportSshConfig } from './components/ImportSshConfig'
 import { Workspace } from './components/Workspace'
 import { remotePathKey } from './components/FileBrowser'
 import { localPathKey } from './components/LocalPane'
@@ -27,6 +28,7 @@ export function App(): React.JSX.Element {
   const [connecting, setConnecting] = useState<string | null>(null)
   const [editing, setEditing] = useState<ServerProfile | 'new' | null>(null)
   const [filter, setFilter] = useState('')
+  const [importing, setImporting] = useState(false)
 
   const reload = useCallback(() => api.servers.list().then(setServers), [])
   useEffect(() => {
@@ -112,6 +114,9 @@ export function App(): React.JSX.Element {
       <aside className="sidebar">
         <div className={`sidebar-head ${isMac ? 'mac-drag' : ''}`}>
           <span className="brand">{t("ServerHub")}</span>
+          <button className="icon-btn" title={t('Import from SSH config')} onClick={() => setImporting(true)}>
+            ⇩
+          </button>
           <button className="icon-btn" title={t("Add server")} onClick={() => setEditing('new')}>
             ＋
           </button>
@@ -123,6 +128,9 @@ export function App(): React.JSX.Element {
               {t("No servers yet.")}
               <button className="btn btn-primary" onClick={() => setEditing('new')}>
                 {t("Add your first server")}
+              </button>
+              <button className="btn" onClick={() => setImporting(true)}>
+                {t('Import from ~/.ssh/config')}
               </button>
             </div>
           )}
@@ -247,6 +255,7 @@ export function App(): React.JSX.Element {
           }}
         />
       )}
+      {importing && <ImportSshConfig onClose={() => setImporting(false)} onImported={reload} />}
     </div>
   )
 }

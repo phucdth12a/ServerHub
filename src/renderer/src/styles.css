@@ -1481,3 +1481,34 @@ mark {
 .file-table .check-col input {
   vertical-align: middle;
 }
+
+/* Import from SSH config */
+.import-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: var(--muted);
+}
+.import-table-wrap {
+  max-height: 50vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.import-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-2);
+  z-index: 1;
+}
+.import-table tbody tr {
+  cursor: pointer;
+}
+.import-table td.import-notes {
+  white-space: normal;
+  min-width: 220px;
+}
+.import-notes .warn {
+  color: var(--warn);
+}

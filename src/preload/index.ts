@@ -18,6 +18,7 @@ import type {
   ServerProfileInput,
   SessionInfo,
   Snippet,
+  SshConfigScan,
   TransferProgress
 } from '../shared/types'
 
@@ -35,6 +36,9 @@ const api = {
     list: (): Promise<ServerProfile[]> => ipcRenderer.invoke('servers:list'),
     save: (p: ServerProfileInput): Promise<ServerProfile> => ipcRenderer.invoke('servers:save', p),
     remove: (id: string): Promise<void> => ipcRenderer.invoke('servers:remove', id),
+    /** Hosts from ~/.ssh/config (or another config file). */
+    scanSshConfig: (path?: string): Promise<SshConfigScan> => ipcRenderer.invoke('servers:scanSshConfig', path),
+    pickSshConfig: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickSshConfig'),
     setExtras: (id: string, extras: { deploys?: DeployProfile[]; snippets?: Snippet[] }): Promise<ServerProfile | undefined> =>
       ipcRenderer.invoke('servers:setExtras', id, extras)
   },

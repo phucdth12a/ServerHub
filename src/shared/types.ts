@@ -26,6 +26,29 @@ export interface ServerProfile {
   snippets?: Snippet[]
 }
 
+/** A host found in ~/.ssh/config, resolved like `ssh` would. */
+export interface SshConfigHost {
+  alias: string
+  host: string
+  port: number
+  user: string
+  /** Private key to use (IdentityFile, else the first default key that exists). */
+  identityFile?: string
+  /** ok, missing file, needs a passphrase, unreadable, or no key at all (password login). */
+  keyStatus: 'ok' | 'missing' | 'encrypted' | 'invalid' | 'none'
+  /** ProxyJump / ProxyCommand value: not supported by ServerHub yet. */
+  proxy?: string
+  /** A saved server with the same host, port and user. */
+  existingId?: string
+  existingName?: string
+}
+
+export interface SshConfigScan {
+  path: string
+  hosts: SshConfigHost[]
+  error?: string
+}
+
 /** A saved command for a server (Run command → quick pick). */
 export interface Snippet {
   id: string

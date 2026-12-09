@@ -6,6 +6,7 @@ import { activateRelease, cancelDeploy, listReleases, previewDeploy, startDeploy
 import * as nginx from './nginx'
 import * as ssh from './ssh'
 import * as local from './local'
+import * as sshconfig from './sshconfig'
 import { store } from './store'
 
 export function registerIpc(): void {
@@ -13,6 +14,13 @@ export function registerIpc(): void {
   ipcMain.handle('servers:list', () => store.list())
   ipcMain.handle('servers:save', (_e, input: ServerProfileInput) => store.upsert(input))
   ipcMain.handle('servers:remove', (_e, id: string) => store.remove(id))
+  ipcMain.handle('servers:scanSshConfig', (_e, path?: string) => sshconfig.scan(path))
+  ipcMain.handle('dialog:pickSshConfig', async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender)
+    const opts: Electron.OpenDialogOptions = { defaultPath: sshconfig.defaultConfigPath(), properties: ['openFile', 'showHiddenFiles'] }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    return res.canceled ? null : res.filePaths[0]
+  })
   ipcMain.handle('servers:setExtras', (_e, id: string, extras: { deploys?: DeployProfile[]; snippets?: Snippet[] }) =>
     store.setExtras(id, extras)
   )
