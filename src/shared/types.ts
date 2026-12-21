@@ -194,7 +194,7 @@ export interface BackupProfile {
   localDir: string
   /** Backups kept in localDir (older ones deleted). */
   keep: number
-  /** Daily at "HH:MM" (while the app runs; a missed one runs at the next start). Empty: manual only. */
+  /** Daily at "HH:MM" (while the app runs; a missed one runs at the next start, a failed one is retried). Empty: manual only. */
   schedule?: string
 }
 
