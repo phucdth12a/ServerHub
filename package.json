@@ -2,7 +2,7 @@
   "name": "serverhub",
   "productName": "ServerHub",
   "version": "0.1.0",
-  "description": "Desktop app to manage servers over SSH: files, PM2, logs, terminal",
+  "description": "Desktop app to manage servers over SSH: files, PM2, deploys, logs, terminal, backups and monitoring",
   "main": "./out/main/index.js",
   "author": "phuhd",
   "private": true,

@@ -1,23 +1,48 @@
 # ServerHub
 
-ServerHub is a desktop app for macOS and Windows that manages Node.js servers over SSH. It covers the file browser, PM2, logs and a terminal.
+ServerHub is a desktop app for macOS and Windows that manages Linux servers over SSH, with a focus on Node.js apps. It brings files, PM2, deploys, logs, a terminal, nginx, services, database backups and monitoring together in one window.
 
 Built with Electron, React, TypeScript and [`ssh2`](https://github.com/mscdex/ssh2).
 
 ## Features
 
+### Servers
+
+- Add, edit, duplicate and delete servers. Servers can be grouped and searched, and you can import them from `~/.ssh/config` or from an exported file.
+- Log in with an **SSH key** (a file or pasted text, with an optional passphrase) or with a **username and password**. Connections can go through a **jump server**.
+- **Test connection** explains a failure in plain words: wrong host, port closed, login refused, wrong key…
+- **Set up key login** creates an ed25519 key or uses one you already have, installs it on the server and tests it.
+- Give each server a **color**. Mark a server as **Production** and ServerHub asks you to type its name before deletes, risky commands (`rm -rf`, `reboot`, `DROP TABLE`…) and restores.
+- Sessions to several servers stay open in tabs. They reconnect by themselves when the connection drops, and can be reopened when the app starts.
+- A red **!** next to a server in the sidebar means a disk is nearly full, a PM2 app has errored, or the last backup failed. The number on **Dashboard** counts websites that are down.
+
+### Server tabs
+
+You can hide the tabs you do not need for a server: right-click a tab, or use **⋯** → **Choose tabs…**.
+
 | Tab | What it does |
 | --- | --- |
-| **Servers** (sidebar) | Add, edit and delete servers, grouped and searchable. Auth by **SSH key** (file or pasted, with optional passphrase) or **username/password**. Secrets are encrypted with the OS keychain (Keychain or DPAPI). The host key is pinned on the first connection and checked on every connection after that. |
-| **Overview** | CPU and RAM charts for the last 5 minutes, hostname, OS, uptime, load, RAM and swap, disk usage, Node and PM2 versions, and the top processes by CPU. Refreshes every 5 s. |
-| **Files** | Two panes: **this computer** on the left and the **server** on the right. Select local files and click **Upload to server →**, drag them across, or double-click a file to upload it into the server folder that is open. Going the other way, **← Download to local** (or dragging) copies server files and whole folders into the local folder that is open. You are asked before anything is overwritten. Hide the local pane with ⇆. The server pane is an SFTP browser with breadcrumbs, filtering and multi-select (⌘/Ctrl, Shift). Upload files or folders with the buttons or by drag and drop. Download, rename and delete. Create new files and folders, and edit text files in place (⌘/Ctrl+S saves). **Run command** runs a command in the current folder, and you can save frequent commands per server; **Terminal here** opens a terminal there. When an upload finishes, a bar offers to **reload or restart** the matching PM2 app. |
-| **PM2** | Process list with status, CPU, memory, uptime and restart count. Auto-refreshes every 5 s. Actions: reload, restart, stop, start, delete, flush logs, reset counters. Also reload all, restart all and `pm2 save`. Each app has buttons that open its logs or only its errors. |
+| **Overview** | Live CPU and RAM charts, hostname, OS, uptime, load, RAM and swap, disk usage, Node and PM2 versions, and the top processes by CPU. **History** charts show CPU, memory and disk over the last 1, 6, 24 or 48 hours; a sample is taken every minute while the server is connected. **System updates** lists pending package updates (apt, dnf, yum, apk), installs them and can reboot the server; ServerHub reconnects when the server is back. |
+| **Files** | Two panes: **this computer** on the left and the **server** on the right. Upload or download by button, by double-click or by dragging between panes. When names clash you choose to overwrite, skip, overwrite only older files, or keep both. Transfers run in parallel and each file is listed with its progress. The path bar shows clickable folders; click empty space or press ⌘/Ctrl+L to type a path. Bookmark folders (⌘/Ctrl+B). **Find** searches file names or **the text inside files** (grep, with regex, match case and file filters); double-click a result to open the file at that line. Edit text files in place, with **Review changes** to see a diff before saving. `.env` files open as a table of variables. You can preview images, change permissions and see folder sizes. **Sync** keeps a local folder uploaded to the server while you edit; syncs restart by themselves when the server connects again. **Run command** runs a command in the current folder; **Terminal here** opens a terminal there. |
+| **PM2** | Process list with status, CPU, memory, uptime and restart count, refreshed every 5 s. Actions: reload, restart, stop, start, delete, flush logs and reset counters, plus reload all, restart all and `pm2 save`. Each app has buttons that open its logs or only its errors. |
 | **Deploy** | Deploy profiles saved per server. Each one runs: ① an optional local build (e.g. `npm run build`) → ② upload, either the whole folder or only listed paths, skipping `node_modules`, `.git`, `.env`… → ③ optional commands on the server, run in the target folder and stopped at the first failure (e.g. `npm ci --omit=dev`) → ④ PM2 reload or restart. Shows a live log and step status, and can be cancelled (cancelling also stops the command on the server). Templates: Node API, Build on server, Build locally, Static site. Two strategies: **overwrite in place**, optionally deleting server files that no longer exist locally (the list is shown before anything is deleted), or **releases** with one-click rollback. |
-| **Nginx** | Lists the sites (`sites-available`/`sites-enabled` or `conf.d`) with their domains, listen ports and proxy targets. Turn sites on or off, edit configs, create a site from a template (reverse proxy, SPA, static), delete a site (a backup is kept in `/tmp`), and test, reload, restart, start or stop nginx. Every change is checked with `nginx -t`, and **if the test fails the previous file is restored automatically**. Runs as root, with passwordless sudo, or with sudo using the saved SSH password. |
+| **Backups** | Database backup jobs for MySQL/MariaDB, PostgreSQL and MongoDB, also inside Docker containers. The dump is compressed on the server, downloaded to a folder on this computer and removed from the server. Jobs can run daily at a set time (a missed run happens at the next start), and only the newest N files are kept. **Restore…** loads a backup file back into the database. Database passwords go through stdin, never on the command line. |
+| **Nginx** | Lists the sites (`sites-available`/`sites-enabled` or `conf.d`) with their domains, listen ports and proxy targets. Turn sites on or off, edit configs, create a site from a template (reverse proxy, SPA, static), delete a site (a backup is kept in `/tmp`), and test, reload, restart, start or stop nginx. Every change is checked with `nginx -t`, and **if the test fails the previous file is restored automatically**. **HTTPS** gets a free Let's Encrypt certificate with certbot, and the certificate list shows when each one expires. |
+| **Services** | **systemd** services (start, stop, restart, enable, view logs). **Docker** containers and compose projects. **Cron jobs** as a list in plain words ("Every day at 03:00") with the next run time, on/off switches and a schedule builder, or as raw text. **Ports** that are listening and which process owns them. **Processes**, which you can stop or force-kill. **Firewall** (ufw): rules, allow or deny a port, turn it on (the SSH port is allowed first). |
+| **Tunnels** | Opens a port of the server (for example a database that only listens on 127.0.0.1) on this computer through the SSH connection. Tunnels can start automatically when the server connects. |
 | **Logs** | **Live tail** (`tail -F`) shows PM2 logs or any log file. It highlights errors and warnings, filters while you type, and has an errors-only mode and a pause button. **Search** runs `grep` on the server, so large logs stay fast. It supports regex, ignore-case, context lines, a result limit, rotated or `.gz` logs, and quick searches (error, exception, ECONNREFUSED, HTTP 5xx…). |
-| **Terminal** | A full xterm terminal with multiple tabs. |
+| **Terminal** | A full xterm terminal with several tabs, split view, search (⌘F on macOS, Ctrl+Shift+F on Windows) and adjustable font size. **Saved commands** can be typed into it. |
+| **History** | Everything ServerHub did on the server (uploads, deletes, deploys, commands, backups…), with a filter and an only-failures view. Stored on this computer only. |
 
-You can keep sessions to several servers open in tabs at the same time.
+### Across servers
+
+- **Dashboard**: every connected server at a glance (CPU, RAM, disk, PM2), plus **website checks** that load your sites at an interval you choose and notify you when one goes down or comes back. A check can also require a word on the page.
+- **Multi-run**: run one command on several servers at once and compare the output.
+- **Saved commands**, for one server or for all of them. They can contain blanks such as `pm2 restart {{app}}` or `{{app=api}}`; ServerHub asks for the values before running and remembers the last ones.
+- **Alerts**: high disk usage, PM2 apps that errored or restart in a loop, lost connections, expiring TLS certificates, failed backups and websites that are down. They show as system notifications and can also be sent to **Telegram, Slack, Discord or a webhook**. The 🔔 in the sidebar keeps the alert history.
+- **Command palette** (⌘/Ctrl+K) to jump to any server, tab or saved command. Most actions have keyboard shortcuts (press ⌘/Ctrl+/ to see them) and right-click menus.
+- **App lock**: lock ServerHub with a password or Touch ID, after some minutes of inactivity, when the screen locks, or with ⌘/Ctrl+Shift+L.
+- Closing the app while uploads, deploys or backups are running asks first.
 
 ## Development
 
@@ -147,15 +172,34 @@ Run it from the **Actions** tab (or push a tag like `v0.1.0`) and download the i
 
 - **pm2 / node not found**: non-interactive SSH sessions often skip `.bashrc`, so nvm never loads. ServerHub already tries `~/.nvm/nvm.sh` and the usual paths (`/usr/local/bin`, `~/.npm-global/bin`, volta, bun…). If that is not enough, fill in **Environment setup** in the server's settings, for example `source ~/.nvm/nvm.sh` or `export PATH=$PATH:/opt/node/bin`.
 - Commands run through `bash -lc`, so the server needs bash. Almost every Linux distribution has it.
-- Data is stored in `servers.json` inside the app data folder (`~/Library/Application Support/serverhub` on macOS, `%APPDATA%\serverhub` on Windows).
+- Admin tasks (nginx, services, firewall, updates, some backups) need root, passwordless `sudo`, or `sudo` with the password saved in the server's settings.
+- Data is stored in the app data folder (`~/Library/Application Support/serverhub` on macOS, `%APPDATA%\serverhub` on Windows):
+
+  | File | Contents |
+  | --- | --- |
+  | `servers.json` | Servers, deploy profiles, saved commands, tunnels, backup jobs (secrets encrypted) |
+  | `settings.json` | App settings, alert options and channels, website checks |
+  | `activity.jsonl` | The History tab |
+  | `alerts.json` | Alert history (the last 500) |
+  | `backup-runs.json`, `deploy-history.json` | Backup and deploy results |
+  | `syncs.json` | Folder syncs to restart when a server connects |
+  | `metrics/` | Samples for the History charts |
+  | `lock.json` | App lock settings (password hash only) |
+
+- **Forgot the app lock password?** Quit ServerHub and delete `lock.json` from the folder above. The lock keeps other people out of the app on an unlocked computer; it does not encrypt your data.
 
 ## Structure
 
 ```
 src/
-  main/       Electron main process: SSH sessions, SFTP, PM2, logs (ssh.ts), deploy (deploy.ts), nginx (nginx.ts), profile storage (store.ts), IPC (ipc.ts)
+  main/       Electron main process
+              ssh.ts (sessions, SFTP, transfers, PM2, logs, grep), deploy.ts, nginx.ts, services.ts (systemd, Docker,
+              cron, ports, firewall, updates), backup.ts, sync.ts, tunnels.ts, monitor.ts + health.ts (alerts, sidebar
+              badges), metrics.ts, uptime.ts, channels.ts, lock.ts, keys.ts, store.ts (storage), ipc.ts
   preload/    Safe bridge (contextBridge) exposing window.api
-  renderer/   React UI: App, Workspace, FileBrowser, Pm2Panel, DeployPanel, NginxPanel, LogsPanel, TerminalPanel, Overview, ServerForm; i18n.tsx + i18n-vi.ts
+  renderer/   React UI: App, Workspace and one component per tab (FileBrowser, Pm2Panel, DeployPanel, BackupsPanel,
+              NginxPanel, ServicesPanel, TunnelsPanel, LogsPanel, TerminalPanel, HistoryPanel, Overview), Dashboard,
+              MultiRun, SettingsModal, AppLock…; cron.ts, diff.ts; i18n.tsx + i18n-vi.ts
   shared/     Types shared by main and renderer
 ```
 
@@ -167,7 +211,10 @@ The renderer runs with `contextIsolation` and `sandbox` turned on and has no acc
 - Host keys are pinned on first connect; a changed key shows a warning and is refused unless you accept it.
 - The UI runs sandboxed with a strict Content-Security-Policy; only `http(s)` links open, in the default browser.
 - Every value placed in a remote command is shell-quoted. Names that come from the server (file names, `find` output) are checked so they can't escape the folder being downloaded or synced.
-- nginx edits only touch files inside the nginx config folder; `sudo` passwords go through stdin, not the command line.
+- nginx edits only touch files inside the nginx config folder. `sudo` and database passwords go through stdin, not the command line.
+- Alert channel URLs and tokens are encrypted like passwords.
+- Servers marked **Production** need their name typed before destructive actions.
+- The optional app lock stores only a salted scrypt hash of its password.
 - Packaged builds disable Electron's `RunAsNode`, `--inspect` and `NODE_OPTIONS` fuses and only load code from the integrity-checked `app.asar`.
 
 ## Language
