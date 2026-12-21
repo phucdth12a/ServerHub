@@ -192,7 +192,11 @@ function LiveTail({ sid, files }: { sid: string; files: string[] }): React.JSX.E
   const gen = useRef(0)
   pausedRef.current = paused
 
+  /** The user wants the tail running (it was started and not stopped): restart it after a reconnect. */
+  const wanted = useRef(false)
+
   const stop = useCallback(() => {
+    wanted.current = false
     gen.current++
     if (streamRef.current) api.ssh.stop(sid, streamRef.current)
     streamRef.current = null
@@ -201,6 +205,7 @@ function LiveTail({ sid, files }: { sid: string; files: string[] }): React.JSX.E
 
   const start = useCallback(async () => {
     stop()
+    wanted.current = true
     const my = ++gen.current
     buf.current = []
     partial.current = ''
@@ -241,6 +246,16 @@ function LiveTail({ sid, files }: { sid: string; files: string[] }): React.JSX.E
       clearInterval(tt)
     }
   }, [])
+
+  const startRef = useRef(start)
+  startRef.current = start
+  useEffect(
+    () =>
+      api.ssh.onState((st) => {
+        if (st.sessionId === sid && st.state === 'connected' && wanted.current && !streamRef.current) startRef.current()
+      }),
+    [sid]
+  )
 
   useEffect(() => {
     start()

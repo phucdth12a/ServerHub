@@ -3,12 +3,13 @@ import { randomUUID } from 'node:crypto'
 import { promises as fsp } from 'node:fs'
 import { posix } from 'node:path'
 import type { WebContents } from 'electron'
-import type { DeployEvent, DeployPreview, DeployProfile, DeployStep, ExecResult, ReleaseList, StepStatus } from '../shared/types'
+import type { DeployEvent, DeployHistoryEntry, DeployPreview, DeployProfile, DeployStep, ExecResult, ReleaseList, StepStatus } from '../shared/types'
 import * as ssh from './ssh'
 import { store } from './store'
 
 interface Run extends ssh.Cancellable {
   owner: WebContents
+  sessionId: string
 }
 
 const runs = new Map<string, Run>()
@@ -105,6 +106,7 @@ async function deleteRemote(sessionId: string, root: string, rels: string[]): Pr
 
 export async function previewDeploy(sessionId: string, serverId: string, deployId: string): Promise<DeployPreview> {
   const p = getProfile(serverId, deployId)
+  if (p.source === 'git') return { files: 0, bytes: 0, deletions: [], git: `${p.gitRepo}${p.gitRef ? ` @ ${p.gitRef}` : ''}` }
   const tree = await ssh.collectTree(p.localDir, p.include ?? [], p.exclude ?? [])
   const preview: DeployPreview = { files: tree.files.length, bytes: tree.files.reduce((a, f) => a + f.size, 0), deletions: [] }
   if ((p.strategy ?? 'inplace') === 'inplace' && p.deleteRemoved) {
@@ -136,6 +138,7 @@ export async function activateRelease(sessionId: string, serverId: string, deplo
   const { releases } = await listReleases(sessionId, serverId, deployId)
   if (!RELEASE_RE.test(name) || !releases.includes(name)) throw new Error(`Release ${name} not found`)
   const r = await ssh.exec(sessionId, `cd ${ssh.q(p.remoteDir)} && ln -sfn ${ssh.q('releases/' + name)} current && echo "current -> releases/${name}"`)
+  ssh.logActivity(sessionId, 'activate release', `${p.name}: ${name}`, r.code === 0)
   if (r.code !== 0 || !p.pm2Target || p.pm2Action === 'none') return r
   const pm = await ssh.pm2Action(sessionId, p.pm2Action ?? 'reload', p.pm2Target, ['--update-env'])
   return { stdout: r.stdout + pm.stdout, stderr: r.stderr + pm.stderr, code: pm.code }
@@ -150,10 +153,72 @@ export function cancelDeploy(runId: string): void {
   r.onCancel?.()
 }
 
+export function deployHistory(serverId: string): DeployHistoryEntry[] {
+  return store.deployHistory(serverId)
+}
+
+/** Deploys running now (of one session, or all), for the close warnings. */
+export function activeDeploys(sessionId?: string): number {
+  let n = 0
+  for (const r of runs.values()) if (!sessionId || r.sessionId === sessionId) n++
+  return n
+}
+
+/** A git URL or path we are willing to pass to `git clone` (no options smuggled in). */
+function checkGit(p: DeployProfile): void {
+  if (!p.gitRepo?.trim() || p.gitRepo.trim().startsWith('-')) throw new Error('Set the git repository URL')
+  if (p.gitRef && !/^[\w./-]+$/.test(p.gitRef)) throw new Error('Invalid branch or tag name')
+}
+
+/** Shell that fetches the repository into dir: a fresh shallow clone, or an update of an existing checkout. */
+function gitFetchScript(p: DeployProfile, dir: string, fresh: boolean): string {
+  const repo = ssh.q(p.gitRepo!.trim())
+  const ref = p.gitRef?.trim()
+  const d = ssh.q(dir)
+  const clone = `git clone --depth 1 ${ref ? `--branch ${ssh.q(ref)} ` : ''}${repo} ${d}`
+  const lines = ['command -v git >/dev/null 2>&1 || { echo "git is not installed on the server"; exit 3; }', 'export GIT_TERMINAL_PROMPT=0']
+  if (fresh) lines.push(`mkdir -p "$(dirname ${d})"`, clone)
+  else
+    lines.push(
+      `if [ -d ${d}/.git ]; then`,
+      `  cd ${d}`,
+      `  git remote set-url origin ${repo}`,
+      ref ? `  git fetch --depth 1 origin ${ssh.q(ref)}` : '  git fetch --depth 1 origin',
+      ref ? '  git reset --hard FETCH_HEAD' : '  git reset --hard "origin/$(git rev-parse --abbrev-ref HEAD)"',
+      `elif [ ! -e ${d} ] || [ -z "$(ls -A ${d} 2>/dev/null)" ]; then`,
+      `  mkdir -p "$(dirname ${d})"`,
+      `  ${clone}`,
+      'else',
+      `  echo "${dir} exists but is not a git checkout. Empty it or use the releases strategy."; exit 4`,
+      'fi'
+    )
+  lines.push(`cd ${d} && echo "commit: $(git log -1 --format='%h %s (%an, %cr)')"`)
+  return lines.join('\n')
+}
+
+/** curl (or wget) the URL from the server until it answers 2xx/3xx or the time is up. */
+function healthScript(url: string, seconds: number): string {
+  const tries = Math.max(1, Math.ceil(seconds / 3))
+  return [
+    `U=${ssh.q(url)}`,
+    `for i in $(seq 1 ${tries}); do`,
+    '  if command -v curl >/dev/null 2>&1; then',
+    `    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$U")`,
+    '  else',
+    `    code=$(wget -q -S -O /dev/null -T 5 "$U" 2>&1 | awk '/HTTP\\//{c=$2} END{print c}')`,
+    '  fi',
+    '  case "$code" in 2*|3*) echo "HTTP $code from $U"; exit 0 ;; esac',
+    `  echo "attempt $i/${tries}: HTTP \${code:-no answer}"`,
+    '  sleep 2',
+    'done',
+    'exit 1'
+  ].join('\n')
+}
+
 export async function startDeploy(sessionId: string, serverId: string, deployId: string, owner: WebContents): Promise<string> {
   const profile = getProfile(serverId, deployId)
   const runId = randomUUID()
-  const run: Run = { owner, cancelled: false }
+  const run: Run = { owner, cancelled: false, sessionId }
   runs.set(runId, run)
   execute(sessionId, profile, runId, run).finally(() => runs.delete(runId))
   return runId
@@ -176,10 +241,35 @@ async function execute(sessionId: string, p: DeployProfile, runId: string, run: 
     log(`\n━━ ${title}\n`)
   }
   const releases = p.strategy === 'releases'
+  const git = p.source === 'git'
   const name = releaseName()
+  let previousRelease: string | null = null
+  let commit = ''
+  let rolledBack = false
   const releaseDir = posix.join(p.remoteDir, 'releases', name)
   const targetDir = releases ? releaseDir : p.remoteDir
   let releaseCreated = false
+
+  const record = (ok: boolean, error?: string): void => {
+    try {
+      const serverId = ssh.sessionServerId(sessionId)
+      store.addDeployHistory(serverId, {
+        id: runId,
+        deployId: p.id,
+        name: p.name,
+        startedAt: started,
+        ms: Date.now() - started,
+        ok,
+        error,
+        release: releases ? name : undefined,
+        source: git ? `git ${p.gitRepo}${p.gitRef ? ` @ ${p.gitRef}` : ''}${commit ? ` · ${commit}` : ''}` : p.localDir,
+        rolledBack
+      })
+      ssh.logActivity(sessionId, 'deploy', `${p.name}${error ? `: ${error}` : ''}`, ok)
+    } catch {
+      /* session gone */
+    }
+  }
 
   /** Run a script on the server with live output; throws on failure. */
   const remote = async (script: string, cwd: string, what: string): Promise<void> => {
@@ -189,8 +279,15 @@ async function execute(sessionId: string, p: DeployProfile, runId: string, run: 
   }
 
   try {
-    // 1. local build
-    if (p.localBuild?.trim()) {
+    if (git) checkGit(p)
+    if (releases) {
+      const cur = await ssh.exec(sessionId, `readlink ${ssh.q(posix.join(p.remoteDir, 'current'))} 2>/dev/null || true`)
+      const prev = posix.basename(cur.stdout.trim())
+      previousRelease = RELEASE_RE.test(prev) ? prev : null
+    }
+
+    // 1. local build (git deploys build on the server, in the remote commands)
+    if (p.localBuild?.trim() && !git) {
       begin('build', `Local build: ${p.localBuild} (in ${p.localDir})`)
       await fsp.access(p.localDir).catch(() => {
         throw new Error(`Local folder not found: ${p.localDir}`)
@@ -201,19 +298,32 @@ async function execute(sessionId: string, p: DeployProfile, runId: string, run: 
       step('build', 'ok')
     } else step('build', 'skipped')
 
-    // 2. upload
-    begin('upload', `Upload ${p.localDir} → ${targetDir}`)
-    const tree = await ssh.collectTree(p.localDir, p.include ?? [], p.exclude ?? [])
-    if (!tree.files.length) throw new Error('Nothing to upload (check the include / exclude lists)')
-    const bytes = tree.files.reduce((a, f) => a + f.size, 0)
-    log(`${tree.files.length} files, ${(bytes / 1024 / 1024).toFixed(2)} MB\n`)
-    const t0 = Date.now()
-    releaseCreated = releases
-    await ssh.uploadTree(sessionId, tree, targetDir, (transferred, total, file) => emit({ type: 'progress', transferred, total, text: file }), run)
-    checkCancel()
-    log(`Uploaded in ${((Date.now() - t0) / 1000).toFixed(1)}s\n`)
-
-    if (!releases && p.deleteRemoved) {
+    // 2. upload, or fetch the code with git on the server
+    if (git) {
+      begin('upload', `git ${releases ? 'clone' : 'pull'} ${p.gitRepo}${p.gitRef ? ` (${p.gitRef})` : ''} → ${targetDir}`)
+      releaseCreated = releases
+      let fetched = ''
+      const code = await ssh.execStream(sessionId, gitFetchScript(p, targetDir, releases), undefined, (t) => {
+        fetched += t
+        log(t.replace(/\r\n/g, '\n'))
+      }, run)
+      checkCancel()
+      if (code !== 0) throw new Error(`git failed (exit code ${code}). For a private repository, the server needs a deploy key with access.`)
+      commit = /commit: (.*)/.exec(fetched)?.[1]?.trim() ?? ''
+    }
+    const tree: { files: ssh.TreeFile[]; dirs: string[] } = git ? { files: [], dirs: [] } : await ssh.collectTree(p.localDir, p.include ?? [], p.exclude ?? [])
+    if (!git) {
+      begin('upload', `Upload ${p.localDir} → ${targetDir}`)
+      if (!tree.files.length) throw new Error('Nothing to upload (check the include / exclude lists)')
+      const bytes = tree.files.reduce((a, f) => a + f.size, 0)
+      log(`${tree.files.length} files, ${(bytes / 1024 / 1024).toFixed(2)} MB\n`)
+      const t0 = Date.now()
+      releaseCreated = releases
+      await ssh.uploadTree(sessionId, tree, targetDir, (transferred, total, file) => emit({ type: 'progress', transferred, total, text: file }), run)
+      checkCancel()
+      log(`Uploaded in ${((Date.now() - t0) / 1000).toFixed(1)}s\n`)
+    }
+    if (!releases && p.deleteRemoved && !git) {
       const gone = await computeDeletions(sessionId, p, tree.files)
       if (gone.length) {
         log(`Deleting ${gone.length} file(s) that no longer exist locally:\n${gone.slice(0, 50).map((g) => `  - ${g}`).join('\n')}${gone.length > 50 ? `\n  … and ${gone.length - 50} more` : ''}\n`)
@@ -280,10 +390,30 @@ async function execute(sessionId: string, p: DeployProfile, runId: string, run: 
       step('pm2', 'ok')
     } else step('pm2', 'skipped')
 
+    // 6. health check, with automatic rollback for releases
+    if (p.healthUrl?.trim()) {
+      begin('health', `Health check ${p.healthUrl}`)
+      const code = await ssh.execStream(sessionId, healthScript(p.healthUrl.trim(), p.healthTimeout ?? 30), undefined, (t) => log(t), run)
+      checkCancel()
+      if (code !== 0) {
+        if (releases && p.autoRollback && previousRelease) {
+          log(`\nHealth check failed: rolling back to ${previousRelease}\n`)
+          const rb = await activateRelease(sessionId, ssh.sessionServerId(sessionId), p.id, previousRelease)
+          log(rb.stdout + rb.stderr)
+          rolledBack = rb.code === 0
+          throw new Error(rolledBack ? `Health check failed; rolled back to ${previousRelease}` : 'Health check failed and the rollback failed too')
+        }
+        throw new Error('Health check failed')
+      }
+      step('health', 'ok')
+    } else step('health', 'skipped')
+
     log(`\n✔ Deploy finished in ${((Date.now() - started) / 1000).toFixed(1)}s\n`)
     emit({ type: 'done', ok: true })
+    record(true)
   } catch (e) {
     const msg = (e as Error).message
+    record(false, msg)
     if (current) step(current, 'failed')
     // A release that never went live is useless: remove it so it can't be activated by mistake.
     if (releaseCreated) {

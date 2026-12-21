@@ -1,47 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
-import type { ExecResult, NginxResult, NginxSite, NginxStatus, PrivMode } from '../shared/types'
+import type { CertInfo, ExecResult, NginxResult, NginxSite, NginxStatus } from '../shared/types'
+import { forgetPriv, priv, runPriv } from './priv'
 import * as ssh from './ssh'
-import { store } from './store'
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const privCache = new Map<string, PrivMode>()
 const statusCache = new Map<string, NginxStatus>()
-
-// ---------------------------------------------------------------- privileges
-
-/** How to run root commands: as root, passwordless sudo, sudo with the saved SSH password, or plain. */
-async function priv(sid: string): Promise<PrivMode> {
-  const cached = privCache.get(sid)
-  if (cached) return cached
-  let mode: PrivMode = 'none'
-  const id = await ssh.exec(sid, 'id -u; sudo -n true 2>/dev/null && echo SUDO_OK')
-  if (id.stdout.trim().split('\n')[0] === '0') mode = 'root'
-  else if (id.stdout.includes('SUDO_OK')) mode = 'sudo'
-  else {
-    const pw = password(sid)
-    if (pw) {
-      const t = await ssh.exec(sid, `sudo -S -p '' true 2>&1 && echo SUDO_OK`, { input: pw + '\n' })
-      if (t.stdout.includes('SUDO_OK')) mode = 'sudo-password'
-    }
-  }
-  privCache.set(sid, mode)
-  return mode
-}
-
-function password(sid: string): string | undefined {
-  const s = store.getWithSecrets(ssh.sessionServerId(sid))
-  return s?.authType === 'password' ? s.secret : undefined
-}
-
-async function runPriv(sid: string, script: string): Promise<ExecResult> {
-  const mode = await priv(sid)
-  if (mode === 'sudo') return ssh.exec(sid, `sudo -n sh -c ${ssh.q(script)}`, { timeoutMs: 120000 })
-  if (mode === 'sudo-password') {
-    return ssh.exec(sid, `sudo -S -p '' sh -c ${ssh.q(script)}`, { input: (password(sid) ?? '') + '\n', timeoutMs: 120000 })
-  }
-  return ssh.exec(sid, script, { timeoutMs: 120000 })
-}
 
 const out = (r: ExecResult): string => (r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim()
 
@@ -226,6 +190,54 @@ export async function control(sid: string, action: string): Promise<NginxResult>
 }
 
 export function forget(sid: string): void {
-  privCache.delete(sid)
+  forgetPriv(sid)
   statusCache.delete(sid)
+}
+
+// ---------------------------------------------------------------- certbot (Let's Encrypt)
+
+const DOMAIN_RE = /^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$/
+
+/** Certificates managed by certbot, with days until expiry. */
+export async function certificates(sid: string): Promise<{ installed: boolean; certs: CertInfo[]; output?: string }> {
+  const r = await runPriv(sid, 'command -v certbot >/dev/null 2>&1 || { echo "@@NONE"; exit 0; }\ncertbot certificates 2>&1', 60000)
+  if (r.stdout.includes('@@NONE')) return { installed: false, certs: [] }
+  const certs: CertInfo[] = []
+  for (const block of r.stdout.split(/Certificate Name:/).slice(1)) {
+    const name = block.split('\n')[0].trim()
+    const domains = (/Domains:\s*(.*)/.exec(block)?.[1] ?? '').trim().split(/\s+/).filter(Boolean)
+    const expLine = /Expiry Date:\s*(.*)/.exec(block)?.[1] ?? ''
+    const expiry = expLine.replace(/\s*\(.*$/, '').trim()
+    let daysLeft: number | null = null
+    const m = /VALID:\s*(\d+)\s*day/i.exec(expLine)
+    if (m) daysLeft = Number(m[1])
+    else if (/INVALID/i.test(expLine)) daysLeft = 0
+    else if (expiry && !Number.isNaN(Date.parse(expiry))) daysLeft = Math.floor((Date.parse(expiry) - Date.now()) / 86400000)
+    certs.push({ name, domains, expiry, daysLeft })
+  }
+  return { installed: true, certs, output: certs.length ? undefined : out(r) }
+}
+
+/** Get a certificate for the domains and let certbot switch the nginx site to HTTPS (with redirect). */
+export async function issueCertificate(sid: string, domains: string[], email: string): Promise<NginxResult> {
+  const list = [...new Set(domains.map((d) => d.trim().toLowerCase()).filter(Boolean))]
+  if (!list.length) throw new Error('Enter at least one domain')
+  const bad = list.find((d) => !DOMAIN_RE.test(d))
+  if (bad) throw new Error(`Not a valid domain: ${bad}`)
+  if (email && !/^[^\s@'"]+@[^\s@'"]+\.[^\s@'"]+$/.test(email)) throw new Error('Not a valid email address')
+  const who = email ? `-m ${ssh.q(email)}` : '--register-unsafely-without-email'
+  const script = [
+    'command -v certbot >/dev/null 2>&1 || { echo "certbot is not installed. Install it first, e.g.: apt install certbot python3-certbot-nginx"; exit 3; }',
+    `certbot --nginx -n --agree-tos --redirect ${who} ${list.map((d) => `-d ${ssh.q(d)}`).join(' ')} 2>&1`
+  ].join('\n')
+  const r = await runPriv(sid, script, 300000)
+  ssh.logActivity(sid, 'certbot', list.join(', '), r.code === 0)
+  return { ok: r.code === 0, output: out(r) }
+}
+
+/** Renew everything due (certbot only renews certificates close to expiry). */
+export async function renewCertificates(sid: string, force = false): Promise<NginxResult> {
+  const r = await runPriv(sid, `certbot renew ${force ? '--force-renewal' : ''} 2>&1 && { systemctl reload nginx 2>&1 || nginx -s reload 2>&1; }`, 300000)
+  ssh.logActivity(sid, 'certbot renew', force ? 'forced' : undefined, r.code === 0)
+  return { ok: r.code === 0, output: out(r) }
 }

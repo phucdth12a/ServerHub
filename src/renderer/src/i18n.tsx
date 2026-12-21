@@ -23,9 +23,14 @@ const Ctx = createContext<{ lang: Lang; setLang: (l: Lang) => void; t: T }>({
 })
 
 export function I18nProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const [lang, setLangState] = useState<Lang>(() => (localStorage.getItem(KEY) as Lang | null) ?? 'en')
+  const [lang, setLangState] = useState<Lang>(() => {
+    const l = (localStorage.getItem(KEY) as Lang | null) ?? 'en'
+    window.api.app.setLang(l) // dialogs and notifications from the main process follow the app's language
+    return l
+  })
   const setLang = useCallback((l: Lang) => {
     localStorage.setItem(KEY, l)
+    window.api.app.setLang(l)
     setLangState(l)
   }, [])
   const t = useCallback<T>((text, vars) => translate(lang, text, vars), [lang])

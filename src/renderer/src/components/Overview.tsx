@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errMsg, fmtBytes, fmtDuration } from '../lib'
 import { Spinner } from '../ui'
 import { useT } from '../i18n'
+import { MetricsHistory, UpdatesCard } from './SystemCards'
 
 const SCRIPT = `
 echo "@@HOST"; hostname
@@ -90,8 +91,7 @@ function Sparkline({ values, max = 100, color }: { values: number[]; max?: numbe
   )
 }
 
-function Meter({ value, max }: { value: number; max: number }): React.JSX.Element {
-  const t = useT()
+export function Meter({ value, max }: { value: number; max: number }): React.JSX.Element {
   const pct = max ? Math.min(100, (value / max) * 100) : 0
   return (
     <div className="meter">
@@ -100,7 +100,7 @@ function Meter({ value, max }: { value: number; max: number }): React.JSX.Elemen
   )
 }
 
-export function Overview({ sid, active }: { sid: string; active: boolean }): React.JSX.Element {
+export function Overview({ sid, serverId, active, notes }: { sid: string; serverId: string; active: boolean; notes?: string }): React.JSX.Element {
   const t = useT()
   const [info, setInfo] = useState<Info | null>(null)
   const [error, setError] = useState('')
@@ -141,6 +141,12 @@ export function Overview({ sid, active }: { sid: string; active: boolean }): Rea
 
   return (
     <div className="panel-pad overview">
+      {notes?.trim() && (
+        <div className="notes-box">
+          <span className="card-label">{t('Notes')}</span>
+          <div className="notes-text">{notes}</div>
+        </div>
+      )}
       <div className="cards">
         <div className="card">
           <div className="card-label">{t("Host")}</div>
@@ -187,6 +193,11 @@ export function Overview({ sid, active }: { sid: string; active: boolean }): Rea
           </div>
         </div>
       )}
+
+      <div className="overview-row">
+        <MetricsHistory serverId={serverId} active={active} />
+        <UpdatesCard sid={sid} active={active} />
+      </div>
 
       <h4>{t("Disks")}</h4>
       <table className="table">

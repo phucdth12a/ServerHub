@@ -3,7 +3,9 @@ import type { LocalEntry, LocalListing } from '@shared/types'
 import { api, errMsg, fmtBytes, fmtDate } from '../lib'
 import { Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
-import { HeaderCheck, RowCheck, usePaneSelection } from './paneSelection'
+import { PathBar } from './PathBar'
+import { HeaderCheck, RowCheck, useListNav, usePaneSelection } from './paneSelection'
+import { fmtKey, isTyping, matches } from '../keys'
 
 export const LOCAL_DRAG = 'application/x-serverhub-local'
 export const REMOTE_DRAG = 'application/x-serverhub-remote'
@@ -22,15 +24,16 @@ export function LocalPane(props: {
   onListing: (l: LocalListing) => void
 }): React.JSX.Element {
   const t = useT()
-  const { toast, ask } = useUi()
+  const { toast, ask, menu } = useUi()
   const [listing, setListing] = useState<LocalListing | null>(null)
-  const [pathInput, setPathInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const lastClicked = useRef<string | null>(null)
+  const paneRef = useRef<HTMLDivElement>(null)
+  const filterRef = useRef<HTMLInputElement>(null)
   const serverIdRef = useRef(props.serverId)
   serverIdRef.current = props.serverId
   const onListing = useRef(props.onListing)
@@ -43,7 +46,6 @@ export function LocalPane(props: {
       const res = await api.local.list(p)
       listingRef.current = res
       setListing(res)
-      setPathInput(res.path)
       if (!keepSelection) setSelected(new Set())
       setError('')
       localStorage.setItem(localPathKey(serverIdRef.current), res.path)
@@ -52,7 +54,6 @@ export function LocalPane(props: {
       return true
     } catch (e) {
       setError(errMsg(e))
-      setPathInput(listingRef.current?.path ?? '')
       return false
     } finally {
       setLoading(false)
@@ -78,6 +79,13 @@ export function LocalPane(props: {
   }, [entries, filter, props.showHidden])
   const selectedEntries = entries.filter((e) => selected.has(e.path))
   const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected, () => load(listingRef.current?.path, true))
+  const nav = useListNav(
+    visible.map((e) => e.path),
+    visible.map((e) => e.name),
+    setSelected,
+    lastClicked,
+    paneRef
+  )
 
   const onRowClick = (e: React.MouseEvent, entry: LocalEntry): void => {
     const next = new Set(e.metaKey || e.ctrlKey ? selected : [])
@@ -103,6 +111,67 @@ export function LocalPane(props: {
     }
   }
 
+  const finder = window.api.platform === 'darwin' ? t('Show in Finder') : t('Show in Explorer')
+  const copyText = (text: string): void => {
+    navigator.clipboard.writeText(text)
+    toast(t('Copied'), 'success')
+  }
+  const openEntry = (e: LocalEntry): void => (e.type === 'dir' ? void load(e.path) : props.onUpload([e.path]))
+  const goUp = (): void => {
+    if (listing?.parent) void load(listing.parent)
+  }
+
+  const rowMenu = (ev: React.MouseEvent, e: LocalEntry): void => {
+    const list = selected.has(e.path) ? selectedEntries : [e]
+    if (!selected.has(e.path)) {
+      setSelected(new Set([e.path]))
+      lastClicked.current = e.path
+    }
+    const one = list.length === 1 ? list[0] : undefined
+    menu(ev, [
+      one?.type === 'dir' && { label: t('Open'), shortcut: fmtKey('Enter'), onClick: () => load(one.path) },
+      { label: t('Upload to server'), shortcut: fmtKey('Mod+U'), onClick: () => props.onUpload(list.map((x) => x.path)) },
+      '-',
+      one && { label: finder, onClick: () => api.local.reveal(one.path) },
+      { label: list.length > 1 ? t('Copy paths') : t('Copy path'), shortcut: fmtKey('Mod+Shift+C'), onClick: () => copyText(list.map((x) => x.path).join('\n')) }
+    ])
+  }
+
+  const folderMenu = (ev: React.MouseEvent): void => {
+    menu(ev, [
+      { label: t('New folder…'), shortcut: fmtKey('Mod+Shift+N'), onClick: newFolder },
+      { label: t('Refresh'), shortcut: fmtKey('Mod+R'), onClick: () => load(listing?.path, true) },
+      { label: window.api.platform === 'darwin' ? t('Open in Finder') : t('Open in Explorer'), onClick: () => listing && api.local.open(listing.path) },
+      '-',
+      listing && { label: t('Copy folder path'), onClick: () => copyText(listing.path) },
+      { label: t('Select all'), shortcut: fmtKey('Mod+A'), onClick: () => setSelected(new Set(visible.map((x) => x.path))) }
+    ])
+  }
+
+  const onPaneKey = (e: React.KeyboardEvent): void => {
+    sel.onKeyDown(e)
+    if (e.defaultPrevented) return
+    if (isTyping(e.target) || (e.target as HTMLElement).closest('.modal-backdrop')) return
+    if (nav(e)) return
+    const one = selectedEntries.length === 1 ? selectedEntries[0] : undefined
+    const keys: [string, () => void][] = [
+      ['Enter', () => one && openEntry(one)],
+      ['Mod+ArrowDown', () => one && openEntry(one)],
+      ['Backspace', goUp],
+      ['Mod+ArrowUp', goUp],
+      ['Alt+ArrowUp', goUp],
+      ['Mod+U', () => selectedEntries.length && props.onUpload(selectedEntries.map((x) => x.path))],
+      ['Mod+Shift+N', newFolder],
+      ['Mod+Shift+C', () => copyText(selectedEntries.length ? selectedEntries.map((x) => x.path).join('\n') : (listing?.path ?? ''))],
+      ['Mod+F', () => (filterRef.current?.focus(), filterRef.current?.select())]
+    ]
+    const hit = keys.find(([k]) => matches(e, k))
+    if (hit) {
+      e.preventDefault()
+      hit[1]()
+    }
+  }
+
   const onDrop = (e: React.DragEvent): void => {
     e.preventDefault()
     setDragOver(false)
@@ -117,8 +186,9 @@ export function LocalPane(props: {
   return (
     <div
       className={`files local-pane ${dragOver ? 'drag-over' : ''}`}
+      ref={paneRef}
       tabIndex={-1}
-      onKeyDown={sel.onKeyDown}
+      onKeyDown={onPaneKey}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes(REMOTE_DRAG)) {
           e.preventDefault()
@@ -142,26 +212,26 @@ export function LocalPane(props: {
         <button className="icon-btn" title={t('Home folder')} onClick={() => load(undefined)}>
           ⌂
         </button>
-        <form
-          className="path-form"
-          onSubmit={(e) => {
-            e.preventDefault()
-            load(pathInput)
-          }}
-        >
-          <input className="input mono" value={pathInput} onChange={(e) => setPathInput(e.target.value)} />
-        </form>
+        <PathBar path={listing?.path ?? ''} crumbs={crumbs} onGo={(p) => load(p)} />
       </div>
       <div className="toolbar toolbar-2">
-        <div className="crumbs">
-          {crumbs.map((c, i) => (
-            <button key={i} onClick={() => load(c.path)}>
-              {c.label}
-            </button>
-          ))}
-        </div>
         <div className="spacer" />
-        <input className="input filter filter-sm" placeholder={t('Filter…')} value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <input
+          className="input filter filter-sm"
+          ref={filterRef}
+          placeholder={t('Filter…')}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && filter) {
+              e.stopPropagation()
+              setFilter('')
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              paneRef.current?.focus()
+            }
+          }}
+        />
         <button className="btn btn-sm" onClick={newFolder}>
           {t('New folder')}
         </button>
@@ -190,7 +260,7 @@ export function LocalPane(props: {
 
       {error && <div className="banner banner-error">{error}</div>}
 
-      <div className="file-table-wrap">
+      <div className="file-table-wrap" onContextMenu={folderMenu}>
         <table className="table file-table">
           <thead>
             <tr>
@@ -211,7 +281,9 @@ export function LocalPane(props: {
             {visible.map((e) => (
               <tr
                 key={e.path}
+                data-path={e.path}
                 className={selected.has(e.path) ? 'selected' : ''}
+                onContextMenu={(ev) => rowMenu(ev, e)}
                 draggable
                 onDragStart={(ev) => {
                   const paths = selected.has(e.path) ? selectedEntries.map((x) => x.path) : [e.path]
@@ -220,7 +292,7 @@ export function LocalPane(props: {
                   ev.dataTransfer.effectAllowed = 'copy'
                 }}
                 onClick={(ev) => onRowClick(ev, e)}
-                onDoubleClick={() => (e.type === 'dir' ? load(e.path) : props.onUpload([e.path]))}
+                onDoubleClick={() => openEntry(e)}
                 title={e.type === 'dir' ? undefined : t('Double-click to upload to {path}', { path: props.remotePath })}
               >
                 <RowCheck checked={selected.has(e.path)} onToggle={() => sel.toggleOne(e.path)} />

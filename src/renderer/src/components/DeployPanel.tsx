@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { DeployEvent, DeployProfile, DeployStep, Pm2Process, ReleaseList, StepStatus } from '@shared/types'
+import type { DeployEvent, DeployHistoryEntry, DeployProfile, DeployStep, Pm2Process, ReleaseList, StepStatus } from '@shared/types'
 import { useT, type T } from '../i18n'
-import { api, errMsg, fmtBytes, stripAnsi } from '../lib'
+import { api, errMsg, fmtBytes, fmtDate, stripAnsi } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 
 const STEPS: { id: DeployStep; label: string }[] = [
@@ -9,7 +9,8 @@ const STEPS: { id: DeployStep; label: string }[] = [
   { id: 'upload', label: 'Upload' },
   { id: 'remote', label: 'Server commands' },
   { id: 'switch', label: 'Switch release' },
-  { id: 'pm2', label: 'PM2' }
+  { id: 'pm2', label: 'PM2' },
+  { id: 'health', label: 'Health check' }
 ]
 
 const DEFAULT_EXCLUDE = ['node_modules', '.git', '.env', '.env.*', '.DS_Store', '*.log', '.idea', '.vscode']
@@ -60,8 +61,9 @@ function fmtRelease(name: string): string {
 function stepDetail(p: DeployProfile, id: DeployStep, t: T): string {
   switch (id) {
     case 'build':
-      return p.localBuild || t('skipped')
+      return p.source === 'git' ? t('skipped (git)') : p.localBuild || t('skipped')
     case 'upload':
+      if (p.source === 'git') return `git ${p.gitRef ? `${p.gitRef} ` : ''}${p.gitRepo ?? ''}`
       return p.include?.length ? p.include.join(', ') : t('whole folder')
     case 'remote':
       return p.remoteCommands?.trim().split('\n').join(' && ') || t('skipped')
@@ -69,6 +71,8 @@ function stepDetail(p: DeployProfile, id: DeployStep, t: T): string {
       return p.strategy === 'releases' ? t('current → new release') : t('skipped')
     case 'pm2':
       return p.pm2Action !== 'none' && p.pm2Target ? `${p.pm2Action} ${p.pm2Target}` : t('skipped')
+    case 'health':
+      return p.healthUrl ? `${p.healthUrl}${p.autoRollback && p.strategy === 'releases' ? ` · ${t('auto rollback')}` : ''}` : t('skipped')
   }
 }
 
@@ -82,7 +86,12 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
   const [preparing, setPreparing] = useState(false)
   const [releases, setReleases] = useState<ReleaseList | null>(null)
   const [activating, setActivating] = useState<string | null>(null)
+  const [history, setHistory] = useState<DeployHistoryEntry[]>([])
   const logRef = useRef<HTMLPreElement>(null)
+  const loadHistory = useCallback(async () => setHistory(await api.deploy.history(serverId)), [serverId])
+  useEffect(() => {
+    loadHistory()
+  }, [loadHistory])
 
   const load = useCallback(async () => {
     const s = (await api.servers.list()).find((x) => x.id === serverId)
@@ -136,9 +145,10 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
         if (e.type === 'done') {
           toast(e.ok ? t('Deploy finished') : t('Deploy failed: {error}', { error: e.error ?? '' }), e.ok ? 'success' : 'error')
           loadReleases()
+          loadHistory()
         }
       }),
-    [toast, t, loadReleases]
+    [toast, t, loadReleases, loadHistory]
   )
 
   useEffect(() => {
@@ -156,16 +166,16 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
       return toast(errMsg(e), 'error')
     }
     setPreparing(false)
+    const dest = p.strategy === 'releases' ? `${p.remoteDir}/releases/…` : p.remoteDir
     const lines = [
-      p.localBuild && `• ${t('Run locally')}: ${p.localBuild}`,
-      `• ${t('Upload {n} files ({size}) → {dir}', {
-        n: preview.files,
-        size: fmtBytes(preview.bytes),
-        dir: p.strategy === 'releases' ? `${p.remoteDir}/releases/…` : p.remoteDir
-      })}`,
+      p.localBuild && !preview.git && `• ${t('Run locally')}: ${p.localBuild}`,
+      preview.git
+        ? `• git: ${preview.git} → ${dest}`
+        : `• ${t('Upload {n} files ({size}) → {dir}', { n: preview.files, size: fmtBytes(preview.bytes), dir: dest })}`,
       p.remoteCommands?.trim() && `• ${t('On server')}: ${p.remoteCommands.trim().split('\n').join(' && ')}`,
       p.strategy === 'releases' && `• ${t('Point {dir}/current at the new release', { dir: p.remoteDir })}`,
-      p.pm2Action !== 'none' && p.pm2Target && `• pm2 ${p.pm2Action} ${p.pm2Target}`
+      p.pm2Action !== 'none' && p.pm2Target && `• pm2 ${p.pm2Action} ${p.pm2Target}`,
+      p.healthUrl && `• ${t('Check {url}', { url: p.healthUrl })}${p.autoRollback && p.strategy === 'releases' ? ` (${t('roll back if it fails')})` : ''}`
     ].filter(Boolean) as string[]
     if (preview.warning) lines.push('', `⚠ ${preview.warning}`)
     if (preview.deletions.length) {
@@ -185,7 +195,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
     if (!ok) return
     try {
       const runId = await api.deploy.start(sid, serverId, p.id)
-      setRun({ runId, profileId: p.id, steps: { build: 'pending', upload: 'pending', remote: 'pending', switch: 'pending', pm2: 'pending' }, log: '' })
+      setRun({ runId, profileId: p.id, steps: { build: 'pending', upload: 'pending', remote: 'pending', switch: 'pending', pm2: 'pending', health: 'pending' }, log: '' })
     } catch (e) {
       toast(errMsg(e), 'error')
     }
@@ -257,7 +267,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
               <div>
                 <h3>{current.name}</h3>
                 <div className="muted small mono">
-                  {current.localDir} → {current.remoteDir}
+                  {current.source === 'git' ? `git ${current.gitRepo}${current.gitRef ? ` @ ${current.gitRef}` : ''}` : current.localDir} → {current.remoteDir}
                 </div>
               </div>
               <div className="spacer" />
@@ -332,32 +342,58 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
                 )}
               </div>
 
-              {current.strategy === 'releases' && (
+              <div className="deploy-side">
+                {current.strategy === 'releases' && (
+                  <div className="releases">
+                    <div className="releases-head">
+                      <b>{t('Releases')}</b>
+                      <button className="icon-btn" title={t('Refresh')} onClick={loadReleases}>
+                        ⟳
+                      </button>
+                    </div>
+                    {!releases?.releases.length && <div className="muted small">{t('No releases yet.')}</div>}
+                    {releases?.releases.map((r) => {
+                      const live = r === releases.current
+                      return (
+                        <div key={r} className={`release ${live ? 'live' : ''}`}>
+                          <span className="mono small">{fmtRelease(r)}</span>
+                          {live ? (
+                            <span className="badge badge-online">{t('running')}</span>
+                          ) : (
+                            <button className="btn btn-xs" disabled={running || !!activating} onClick={() => activate(current, r)}>
+                              {activating === r ? <Spinner /> : r < (releases.current ?? '') ? `↶ ${t('Rollback')}` : t('Activate')}
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
                 <div className="releases">
                   <div className="releases-head">
-                    <b>{t('Releases')}</b>
-                    <button className="icon-btn" title={t('Refresh')} onClick={loadReleases}>
+                    <b>{t('History')}</b>
+                    <button className="icon-btn" title={t('Refresh')} onClick={loadHistory}>
                       ⟳
                     </button>
                   </div>
-                  {!releases?.releases.length && <div className="muted small">{t('No releases yet.')}</div>}
-                  {releases?.releases.map((r) => {
-                    const live = r === releases.current
-                    return (
-                      <div key={r} className={`release ${live ? 'live' : ''}`}>
-                        <span className="mono small">{fmtRelease(r)}</span>
-                        {live ? (
-                          <span className="badge badge-online">{t('running')}</span>
-                        ) : (
-                          <button className="btn btn-xs" disabled={running || !!activating} onClick={() => activate(current, r)}>
-                            {activating === r ? <Spinner /> : r < (releases.current ?? '') ? `↶ ${t('Rollback')}` : t('Activate')}
-                          </button>
-                        )}
+                  {!history.length && <div className="muted small">{t('No deploys yet.')}</div>}
+                  {history.slice(0, 30).map((h) => (
+                    <div key={h.id} className="release history-row" title={[h.source, h.error].filter(Boolean).join('\n')}>
+                      <span className={h.ok ? 'ok' : 'bad'}>{h.ok ? '✔' : '✖'}</span>
+                      <div className="history-main">
+                        <div className="small">
+                          <b>{h.name}</b> <span className="muted">{fmtDate(h.startedAt)}</span>
+                        </div>
+                        <div className="muted small">
+                          {(h.ms / 1000).toFixed(0)}s{h.release ? ` · ${fmtRelease(h.release)}` : ''}
+                          {h.rolledBack && <span className="warn"> · {t('rolled back')}</span>}
+                        </div>
+                        {h.error && <div className="bad small wrap-cell">{h.error}</div>}
                       </div>
-                    )
-                  })}
+                    </div>
+                  ))}
                 </div>
-              )}
+              </div>
             </div>
           </>
         )}
@@ -399,8 +435,15 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
     strategy: i.strategy ?? 'inplace',
     keepReleases: String(i.keepReleases ?? 5),
     sharedPaths: (i.sharedPaths ?? ['.env']).join('\n'),
-    deleteRemoved: i.deleteRemoved ?? false
+    deleteRemoved: i.deleteRemoved ?? false,
+    source: i.source ?? 'local',
+    gitRepo: i.gitRepo ?? '',
+    gitRef: i.gitRef ?? '',
+    healthUrl: i.healthUrl ?? '',
+    healthTimeout: String(i.healthTimeout ?? 30),
+    autoRollback: i.autoRollback ?? true
   })
+  const git = f.source === 'git'
   const [procs, setProcs] = useState<Pm2Process[]>([])
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
     setF((x) => ({ ...x, [k]: e.target.value }))
@@ -427,7 +470,9 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
 
   const save = (): void => {
     if (!f.name.trim()) return toast(t('Give the profile a name'), 'error')
-    if (!f.localDir.trim()) return toast(t('Choose the local project folder'), 'error')
+    if (!git && !f.localDir.trim()) return toast(t('Choose the local project folder'), 'error')
+    if (git && !f.gitRepo.trim()) return toast(t('Enter the git repository URL'), 'error')
+    if (f.healthUrl.trim() && !/^https?:\/\//.test(f.healthUrl.trim())) return toast(t('The health check URL must start with http:// or https://'), 'error')
     const remoteDir = f.remoteDir.trim().replace(/\/+$/, '')
     if (!remoteDir.startsWith('/')) return toast(t('Remote folder must be an absolute path, e.g. /var/www/app or /home/ubuntu/app'), 'error')
     if (remoteDir.split('/').filter(Boolean).length < 2) return toast(t('Use a dedicated folder (at least two levels deep, e.g. /var/www/app)'), 'error')
@@ -447,7 +492,13 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
       strategy: f.strategy as DeployProfile['strategy'],
       keepReleases: Math.max(1, Math.min(50, Number(f.keepReleases) || 5)),
       sharedPaths: lines(f.sharedPaths),
-      deleteRemoved: f.strategy === 'inplace' && f.deleteRemoved
+      deleteRemoved: f.strategy === 'inplace' && f.deleteRemoved && !git,
+      source: git ? 'git' : 'local',
+      gitRepo: f.gitRepo.trim() || undefined,
+      gitRef: f.gitRef.trim() || undefined,
+      healthUrl: f.healthUrl.trim() || undefined,
+      healthTimeout: Math.max(5, Math.min(600, Number(f.healthTimeout) || 30)),
+      autoRollback: f.autoRollback
     })
   }
 
@@ -485,36 +536,65 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
           <input className="input" autoFocus value={f.name} onChange={set('name')} placeholder="API production" />
         </label>
 
-        <div className="span-2 form-section">1 · {t('On this machine')}</div>
-        <label className="span-2">
-          {t('Project folder')}
-          <div className="input-row">
-            <input className="input mono" value={f.localDir} onChange={set('localDir')} placeholder="/Users/me/projects/api" />
-            <button
-              className="btn"
-              onClick={async () => {
-                const [d] = await api.local.pick(true)
-                if (d) setF((x) => ({ ...x, localDir: d, name: x.name || d.split(/[\\/]/).pop() || '' }))
-              }}
-            >
-              {t('Browse…')}
+        <div className="span-2">
+          <div className="seg seg-sm">
+            <button className={!git ? 'active' : ''} onClick={() => setF((x) => ({ ...x, source: 'local' }))}>
+              {t('Upload from this computer')}
+            </button>
+            <button className={git ? 'active' : ''} onClick={() => setF((x) => ({ ...x, source: 'git' }))}>
+              {t('Pull from git on the server')}
             </button>
           </div>
-        </label>
-        <label className="span-2">
-          {t('Build command')} <em className="muted">{t('(optional, runs in the project folder before upload)')}</em>
-          <input className="input mono" value={f.localBuild} onChange={set('localBuild')} placeholder="npm run build" />
-        </label>
+        </div>
+        {git && (
+          <>
+            <label>
+              {t('Repository')}
+              <input className="input mono" value={f.gitRepo} onChange={set('gitRepo')} placeholder="git@github.com:me/api.git" />
+            </label>
+            <label>
+              {t('Branch or tag')} <em className="muted">{t('(empty = default branch)')}</em>
+              <input className="input mono" value={f.gitRef} onChange={set('gitRef')} placeholder="main" />
+            </label>
+            <p className="span-2 muted small">
+              {t('The server clones the repository itself, so it needs access: for a private repo add a deploy key (the server\'s SSH public key) to the repository. Build on the server with the commands in step 3, e.g. npm ci && npm run build.')}
+            </p>
+          </>
+        )}
+        {!git && (
+          <>
+            <div className="span-2 form-section">1 · {t('On this machine')}</div>
+            <label className="span-2">
+              {t('Project folder')}
+              <div className="input-row">
+                <input className="input mono" value={f.localDir} onChange={set('localDir')} placeholder="/Users/me/projects/api" />
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const [d] = await api.local.pick(true)
+                    if (d) setF((x) => ({ ...x, localDir: d, name: x.name || d.split(/[\\/]/).pop() || '' }))
+                  }}
+                >
+                  {t('Browse…')}
+                </button>
+              </div>
+            </label>
+            <label className="span-2">
+              {t('Build command')} <em className="muted">{t('(optional, runs in the project folder before upload)')}</em>
+              <input className="input mono" value={f.localBuild} onChange={set('localBuild')} placeholder="npm run build" />
+            </label>
 
-        <div className="span-2 form-section">2 · {t('Upload')}</div>
-        <label>
-          {t('Upload only')} <em className="muted">{t('(one per line, empty = whole folder)')}</em>
-          <textarea className="input mono" rows={5} value={f.include} onChange={set('include')} placeholder={'dist\npackage.json\npackage-lock.json'} />
-        </label>
-        <label>
-          {t('Skip')} <em className="muted">{t('(names or globs)')}</em>
-          <textarea className="input mono" rows={5} value={f.exclude} onChange={set('exclude')} />
-        </label>
+            <div className="span-2 form-section">2 · {t('Upload')}</div>
+            <label>
+              {t('Upload only')} <em className="muted">{t('(one per line, empty = whole folder)')}</em>
+              <textarea className="input mono" rows={5} value={f.include} onChange={set('include')} placeholder={'dist\npackage.json\npackage-lock.json'} />
+            </label>
+            <label>
+              {t('Skip')} <em className="muted">{t('(names or globs)')}</em>
+              <textarea className="input mono" rows={5} value={f.exclude} onChange={set('exclude')} />
+            </label>
+          </>
+        )}
         <label className="span-2">
           {t('Remote folder')}
           <input className="input mono" value={f.remoteDir} onChange={set('remoteDir')} placeholder="/var/www/api" />
@@ -547,7 +627,7 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
               <input className="input" type="number" min={1} max={50} value={f.keepReleases} onChange={set('keepReleases')} />
             </label>
           </>
-        ) : (
+        ) : git ? null : (
           <label className="span-2 check check-block">
             <input type="checkbox" checked={f.deleteRemoved} onChange={(e) => setF((x) => ({ ...x, deleteRemoved: e.target.checked }))} />
             <span>
@@ -583,6 +663,22 @@ function DeployForm(props: { sid: string; initial: DeployProfile; onClose: () =>
             ))}
           </datalist>
         </label>
+
+        <div className="span-2 form-section">5 · {t('Health check (optional)')}</div>
+        <label>
+          {t('URL, requested from the server')}
+          <input className="input mono" value={f.healthUrl} onChange={set('healthUrl')} placeholder="http://127.0.0.1:3000/health" />
+        </label>
+        <label>
+          {t('Keep trying for (seconds)')}
+          <input className="input" type="number" min={5} max={600} value={f.healthTimeout} onChange={set('healthTimeout')} />
+        </label>
+        {releases && (
+          <label className="span-2 check check-block">
+            <input type="checkbox" checked={f.autoRollback} onChange={(e) => setF((x) => ({ ...x, autoRollback: e.target.checked }))} />
+            {t('If the check fails, switch back to the previous release automatically')}
+          </label>
+        )}
       </div>
     </Modal>
   )

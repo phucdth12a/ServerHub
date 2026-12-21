@@ -56,3 +56,18 @@ const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g
 export function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, '')
 }
+
+/** Colors a server can be labeled with. */
+export const SERVER_COLORS: { id: string; label: string; hex: string }[] = [
+  { id: 'red', label: 'Red', hex: '#ef5b5b' },
+  { id: 'orange', label: 'Orange', hex: '#f08c3a' },
+  { id: 'yellow', label: 'Yellow', hex: '#e0c03b' },
+  { id: 'green', label: 'Green', hex: '#3fb97d' },
+  { id: 'blue', label: 'Blue', hex: '#4c8dff' },
+  { id: 'purple', label: 'Purple', hex: '#a374f0' }
+]
+export const serverColor = (id?: string): string | undefined => SERVER_COLORS.find((c) => c.id === id)?.hex
+
+/** Commands worth a second look before running them on a production server. */
+export const RISKY_COMMAND =
+  /\brm\s+-[a-z]*[rf]|\b(reboot|shutdown|halt|poweroff|mkfs\S*|fdisk|wipefs)\b|\bdd\s+.*\bof=|\b(drop|truncate)\s+(table|database|schema)\b|\bsystemctl\s+(stop|restart|disable|mask)\b|\bkill(all)?\s+-9\b|\bpkill\b|\bufw\s+(disable|reset|delete)\b|\biptables\s+-F\b|\bchmod\s+-R\s+0?777\b|\bchown\s+-R\b|\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+.*--force)\b|\bdocker\s+(rm|rmi|system\s+prune|volume\s+rm)\b|\bpm2\s+(delete|kill|stop)\b|\bcrontab\s+-r\b|>\s*\/etc\//i

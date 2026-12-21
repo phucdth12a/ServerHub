@@ -1,18 +1,40 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ExecResult, LocalListing, Pm2Process, RemoteEntry, Snippet } from '@shared/types'
-import { api, errMsg, fmtBytes, fmtDate, joinPath, parentPath, stripAnsi } from '../lib'
-import { Modal, Spinner, useUi } from '../ui'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import type { ConflictPolicy, ExecResult, LocalListing, SyncStatus, Pm2Process, RemoteEntry, Snippet } from '@shared/types'
+import { api, errMsg, fmtBytes, fmtDate, joinPath, parentPath, RISKY_COMMAND, stripAnsi } from '../lib'
+import { Modal, ServerScope, Spinner, useUi, type MenuItem } from '../ui'
 import { useT } from '../i18n'
 import { LOCAL_DRAG, LocalPane, REMOTE_DRAG } from './LocalPane'
-import { HeaderCheck, RowCheck, usePaneSelection } from './paneSelection'
+import { HeaderCheck, RowCheck, useListNav, usePaneSelection } from './paneSelection'
+import { fmtKey, isTyping, matches } from '../keys'
 import { applyProgress, newTransfer, TransferList, type Transfer } from './Transfers'
+import { commandVars, useCommandVars } from './CommandVars'
+import { DiffView, EnvEditorModal, FindModal, IMAGE_RE, ImagePreviewModal, isEnvFile, PermissionsModal, UploadConflictModal } from './FileTools'
+import { SyncBar, SyncModal } from './SyncModal'
+import { PathBar, posixCrumbs } from './PathBar'
 
 const TEXT_LIMIT = 5 * 1024 * 1024
 const SPLIT_KEY = 'serverhub.localPane'
 /** Last server folder per server, with the default path it was saved against. */
 export const remotePathKey = (serverId: string): string => `serverhub.remotePath.${serverId}`
+/** Bookmarked server folders, per server. */
+const bookmarksKey = (serverId: string): string => `serverhub.bookmarks.${serverId}`
+function readBookmarks(serverId: string): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(bookmarksKey(serverId)) ?? '[]')
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
 
 const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p
+const ARCHIVE_RE = /\.(tar|tar\.(gz|bz2|xz|zst)|tgz|tbz2?|txz|zip|gz)$/i
+
+function stamp(): string {
+  const d = new Date()
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
+}
 
 export function FileBrowser(props: {
   sid: string
@@ -23,16 +45,15 @@ export function FileBrowser(props: {
 }): React.JSX.Element {
   const t = useT()
   const { sid } = props
-  const { toast, ask } = useUi()
+  const { toast, ask, menu } = useUi()
   const [path, setPath] = useState(props.startPath)
-  const [pathInput, setPathInput] = useState(props.startPath)
   const [entries, setEntries] = useState<RemoteEntry[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [showHidden, setShowHidden] = useState(true)
-  const [editing, setEditing] = useState<{ path: string; content: string; original: string } | null>(null)
+  const [editing, setEditing] = useState<{ path: string; content: string; original: string; line?: number } | null>(null)
   const [transfers, setTransfers] = useState<Record<string, Transfer>>({})
   const [afterUpload, setAfterUpload] = useState<string | null>(null)
   const [runOpen, setRunOpen] = useState(false)
@@ -41,22 +62,35 @@ export function FileBrowser(props: {
   const [localRefresh, setLocalRefresh] = useState(0)
   const localListing = useRef<LocalListing | null>(null)
   const lastClicked = useRef<string | null>(null)
+  /** Items the permissions dialog is open for. */
+  const [permsFor, setPermsFor] = useState<RemoteEntry[] | null>(null)
+  const paneRef = useRef<HTMLDivElement>(null)
+  const filterRef = useRef<HTMLInputElement>(null)
+  const editPath = useRef<(() => void) | null>(null)
+  const [findOpen, setFindOpen] = useState(false)
+  const [sizes, setSizes] = useState<{ dir: string; map: Record<string, number> } | null>(null)
+  const [sizing, setSizing] = useState(false)
+  const [envEditing, setEnvEditing] = useState<{ path: string; content: string } | null>(null)
+  const [preview, setPreview] = useState<RemoteEntry | null>(null)
+  const [bookmarks, setBookmarks] = useState<string[]>(() => readBookmarks(props.serverId))
+  const [bmOpen, setBmOpen] = useState(false)
+  const [syncOpen, setSyncOpen] = useState(false)
+  const [syncs, setSyncs] = useState<SyncStatus[]>([])
+  const [conflict, setConflict] = useState<{ items: RemoteEntry[]; dir: string; resolve: (p: ConflictPolicy | null) => void } | null>(null)
 
   const load = useCallback(
-    async (p: string): Promise<boolean> => {
+    async (p: string, select?: string): Promise<boolean> => {
       setLoading(true)
       try {
         const res = await api.sftp.list(sid, p)
         setPath(res.path)
-        setPathInput(res.path)
         setEntries(res.entries)
-        setSelected(new Set())
+        setSelected(new Set(select ? [select] : []))
         setError('')
         localStorage.setItem(remotePathKey(props.serverId), JSON.stringify({ path: res.path, base: props.startPath }))
         return true
       } catch (e) {
         setError(errMsg(e))
-        setPathInput(path)
         return false
       } finally {
         setLoading(false)
@@ -124,6 +158,13 @@ export function FileBrowser(props: {
 
   const selectedEntries = entries.filter((e) => selected.has(e.path))
   const sel = usePaneSelection(visible.map((e) => e.path), selected, setSelected, () => load(path))
+  const nav = useListNav(
+    visible.map((e) => e.path),
+    visible.map((e) => e.name),
+    setSelected,
+    lastClicked,
+    paneRef
+  )
 
   const onRowClick = (e: React.MouseEvent, entry: RemoteEntry): void => {
     const next = new Set(e.metaKey || e.ctrlKey ? selected : [])
@@ -137,42 +178,144 @@ export function FileBrowser(props: {
     setSelected(next)
   }
 
+  // Folder syncs of this session.
+  useEffect(() => {
+    api.sync.status(sid).then(setSyncs)
+    return api.sync.onEvent((st) => {
+      if (st.sessionId !== sid) return
+      setSyncs((cur) => (st.running ? [...cur.filter((x) => x.id !== st.id), st] : cur.filter((x) => x.id !== st.id)))
+    })
+  }, [sid])
+
+  // Saves from an external editor are uploaded in the background: report them.
+  useEffect(
+    () =>
+      api.edit.onEvent((ev) => {
+        if (ev.sessionId !== sid) return
+        if (ev.status === 'uploaded') {
+          toast(t('Uploaded {file}', { file: baseName(ev.remotePath) }), 'success')
+          if (parentPath(ev.remotePath) === pathRef.current) load(pathRef.current)
+        } else if (ev.status === 'error') toast(t('Upload of {file} failed: {error}', { file: baseName(ev.remotePath), error: ev.error ?? '' }), 'error')
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sid, toast]
+  )
+
+  const openExternal = async (entry: RemoteEntry): Promise<void> => {
+    try {
+      await api.edit.open(sid, entry.path)
+      toast(t('Opened {file}. Every save is uploaded to the server while ServerHub is open.', { file: entry.name }), 'info')
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    }
+  }
+
+  const folderSizes = async (): Promise<void> => {
+    setSizing(true)
+    try {
+      setSizes({ dir: path, map: await api.sftp.dirSizes(sid, path) })
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    } finally {
+      setSizing(false)
+    }
+  }
+
+  const compress = async (list: RemoteEntry[] = selectedEntries): Promise<void> => {
+    if (!list.length) return
+    const base = list.length === 1 ? list[0].name : baseName(path) || 'archive'
+    const name = await ask({
+      title: t('Compress'),
+      message: t('Creates the archive in this folder. End the name with .zip for a zip file.'),
+      input: `${base}-${stamp()}.tar.gz`,
+      confirmText: t('Compress')
+    })
+    if (typeof name !== 'string' || !name.trim()) return
+    if (entries.some((e) => e.name === name.trim())) return toast(t('A file with that name already exists'), 'error')
+    toast(t('Compressing…'), 'info')
+    try {
+      await api.sftp.archive(sid, path, list.map((e) => e.name), name.trim(), /\.zip$/i.test(name) ? 'zip' : 'tar.gz')
+      toast(t('Created {file}', { file: name.trim() }), 'success')
+      load(path, joinPath(path, name.trim()))
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    }
+  }
+
+  const extract = async (entry: RemoteEntry): Promise<void> => {
+    const dest = await ask({ title: t('Extract {name}', { name: entry.name }), message: t('Into folder (created if needed):'), input: path, confirmText: t('Extract') })
+    if (typeof dest !== 'string' || !dest.trim()) return
+    toast(t('Extracting…'), 'info')
+    try {
+      await api.sftp.extract(sid, entry.path, dest.trim())
+      toast(t('Extracted into {path}', { path: dest.trim() }), 'success')
+      load(path)
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    }
+  }
+
+  const retryTransfer = async (id: string): Promise<void> => {
+    const old = transfers[id]
+    try {
+      const nid = await api.sftp.retryFailed(id)
+      setTransfers((x) => {
+        const { [id]: _, ...rest } = x
+        return { ...rest, [nid]: newTransfer(nid, old?.kind ?? 'up', { dir: old?.dir }) }
+      })
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    }
+  }
+
   const open = async (entry: RemoteEntry): Promise<void> => {
     if (entry.type === 'dir') return void (await load(entry.path))
+    if (IMAGE_RE.test(entry.name)) return setPreview(entry)
     // Logs and big files go to the Logs tab (tail/search) instead of the editor.
     if (/\.log(\.\d+)?$/i.test(entry.name) || entry.size > TEXT_LIMIT) return props.onOpenLog(entry.path)
     try {
       const content = await api.sftp.read(sid, entry.path)
+      if (isEnvFile(entry.name)) return setEnvEditing({ path: entry.path, content })
       setEditing({ path: entry.path, content, original: content })
     } catch (e) {
       toast(errMsg(e), 'error')
     }
   }
 
+  /** Open a file from "search inside files", at the matching line. */
+  const openAt = async (p: string, line: number): Promise<void> => {
+    try {
+      const content = await api.sftp.read(sid, p)
+      setEditing({ path: p, content, original: content, line })
+    } catch (e) {
+      // Too big for the editor: the Logs tab can page through it.
+      if (/too large/i.test(errMsg(e))) props.onOpenLog(p)
+      else toast(errMsg(e), 'error')
+    }
+  }
+
   const startUpload = async (localPaths: string[]): Promise<void> => {
     if (!localPaths.length) return
     const dir = path
-    const existing = new Set(entries.map((e) => e.name))
-    const clash = localPaths.map(baseName).filter((n) => existing.has(n))
+    const names = new Set(localPaths.map(baseName))
+    const clash = entries.filter((e) => names.has(e.name))
+    let policy: ConflictPolicy = 'overwrite'
     if (clash.length) {
-      const ok = await ask({
-        title: t('Overwrite on server?'),
-        message: t('{what} already exists in {path}. Upload and overwrite?', { what: clash.length > 3 ? t('{n} items', { n: clash.length }) : clash.join(', '), path: dir }),
-        confirmText: t('Overwrite'),
-        danger: true
-      })
-      if (!ok) return
+      const choice = await new Promise<ConflictPolicy | null>((resolve) => setConflict({ items: clash, dir, resolve }))
+      setConflict(null)
+      if (!choice) return
+      policy = choice
     }
     try {
-      const id = await api.sftp.upload(sid, localPaths, dir)
+      const id = await api.sftp.upload(sid, localPaths, dir, policy)
       setTransfers((tt) => ({ ...tt, [id]: newTransfer(id, 'up', { dir }) }))
     } catch (e) {
       toast(errMsg(e), 'error')
     }
   }
 
-  const download = async (): Promise<void> => {
-    for (const e of selectedEntries.filter((x) => x.type !== 'dir')) {
+  const download = async (list: RemoteEntry[] = selectedEntries): Promise<void> => {
+    for (const e of list.filter((x) => x.type !== 'dir')) {
       try {
         const id = await api.sftp.download(sid, e.path)
         if (id) setTransfers((tt) => ({ ...tt, [id]: newTransfer(id, 'down', { file: e.name, total: e.size }) }))
@@ -180,7 +323,7 @@ export function FileBrowser(props: {
         toast(errMsg(err), 'error')
       }
     }
-    if (selectedEntries.some((x) => x.type === 'dir')) toast(t("Folders cannot be downloaded directly, compress them first (Run command → tar)."), 'info')
+    if (list.some((x) => x.type === 'dir')) toast(t("Folders cannot be downloaded directly, compress them first (Run command → tar)."), 'info')
   }
 
   /** Download into the local pane's folder (folders included, recursively). */
@@ -236,8 +379,7 @@ export function FileBrowser(props: {
     }
   }
 
-  const renameSel = async (): Promise<void> => {
-    const e = selectedEntries[0]
+  const renameSel = async (e: RemoteEntry | undefined = selectedEntries[0]): Promise<void> => {
     if (!e) return
     const name = await ask({ title: t("Rename"), input: e.name, confirmText: t("Rename") })
     if (typeof name !== 'string' || !name.trim() || name === e.name) return
@@ -249,9 +391,9 @@ export function FileBrowser(props: {
     }
   }
 
-  const deleteSel = async (): Promise<void> => {
-    if (!selectedEntries.length) return
-    const names = selectedEntries.map((e) => e.name)
+  const deleteSel = async (list: RemoteEntry[] = selectedEntries): Promise<void> => {
+    if (!list.length) return
+    const names = list.map((e) => e.name)
     const ok = await ask({
       title: t("Delete"),
       message: t('Permanently delete {what}? Folders are deleted with everything inside. This cannot be undone.', { what: names.length > 3 ? t('{n} items', { n: names.length }) : names.join(', ') }),
@@ -259,7 +401,7 @@ export function FileBrowser(props: {
       danger: true
     })
     if (!ok) return
-    for (const e of selectedEntries) {
+    for (const e of list) {
       try {
         await api.sftp.remove(sid, e.path)
       } catch (err) {
@@ -281,6 +423,116 @@ export function FileBrowser(props: {
     }
   }
 
+  /** Menu / ⌘D: into the local pane's folder when it is open (folders too), else ask where to save. */
+  const downloadHere = (list: RemoteEntry[] = selectedEntries): void => {
+    const l = localListing.current
+    if (showLocal && l) void downloadTo(list.map((e) => e.path), l.path, new Set(l.entries.map((x) => x.name)))
+    else void download(list)
+  }
+
+  const copyText = (text: string): void => {
+    navigator.clipboard.writeText(text)
+    toast(t('Copied'), 'success')
+  }
+  const isBookmarked = bookmarks.includes(path)
+  const toggleBookmark = (dir = path): void => {
+    const next = bookmarks.includes(dir) ? bookmarks.filter((b) => b !== dir) : [...bookmarks, dir].sort()
+    localStorage.setItem(bookmarksKey(props.serverId), JSON.stringify(next))
+    setBookmarks(next)
+  }
+  const pickUpload = async (folder: boolean): Promise<void> => startUpload(await api.local.pick(folder))
+  const isMac = window.api.platform === 'darwin'
+  const DELETE_KEY = isMac ? 'Mod+Backspace' : 'Delete'
+
+  /** Right-click on a file or folder: acts on the selection if the row is in it, else on that row alone. */
+  const rowMenu = (ev: React.MouseEvent, e: RemoteEntry): void => {
+    const list = selected.has(e.path) ? selectedEntries : [e]
+    if (!selected.has(e.path)) {
+      setSelected(new Set([e.path]))
+      lastClicked.current = e.path
+    }
+    const one = list.length === 1 ? list[0] : undefined
+    const file = one?.type === 'file' ? one : undefined
+    const dir = one?.type === 'dir' ? one : undefined
+    menu(ev, [
+      one && { label: dir ? t('Open') : t('Open / edit'), shortcut: fmtKey('Enter'), onClick: () => open(one) },
+      file && { label: t('Open in editor'), shortcut: fmtKey('Mod+E'), onClick: () => openExternal(file) },
+      file && { label: t('Open in Logs'), onClick: () => props.onOpenLog(file.path) },
+      dir && { label: t('Search logs in folder'), onClick: () => props.onOpenLog(dir.path, true) },
+      dir && { label: t('Terminal here'), onClick: () => props.onOpenTerminal(dir.path) },
+      dir && { label: bookmarks.includes(dir.path) ? t('Remove bookmark') : t('Bookmark'), onClick: () => toggleBookmark(dir.path) },
+      '-',
+      { label: showLocal ? t('Download to local') : t('Download'), shortcut: fmtKey('Mod+D'), onClick: () => downloadHere(list) },
+      { label: list.length > 1 ? t('Copy paths') : t('Copy path'), shortcut: fmtKey('Mod+Shift+C'), onClick: () => copyText(list.map((x) => x.path).join('\n')) },
+      one && { label: t('Copy name'), onClick: () => copyText(one.name) },
+      '-',
+      one && { label: t('Rename…'), shortcut: fmtKey('F2'), onClick: () => renameSel(one) },
+      { label: t('Permissions…'), shortcut: fmtKey('Mod+I'), onClick: () => setPermsFor(list) },
+      { label: t('Compress…'), onClick: () => compress(list) },
+      file && ARCHIVE_RE.test(file.name) && { label: t('Extract…'), onClick: () => extract(file) },
+      '-',
+      { label: list.length > 1 ? t('Delete {n} items…', { n: list.length }) : t('Delete…'), shortcut: fmtKey(DELETE_KEY), danger: true, onClick: () => deleteSel(list) }
+    ])
+  }
+
+  /** Right-click on empty space: things to do in this folder. */
+  const folderMenu = (ev: React.MouseEvent): void => {
+    menu(ev, [
+      { label: t('New folder…'), shortcut: fmtKey('Mod+Shift+N'), onClick: newFolder },
+      { label: t('New file…'), shortcut: fmtKey('Mod+Alt+N'), onClick: newFile },
+      { label: t('Upload files…'), shortcut: fmtKey('Mod+U'), onClick: () => pickUpload(false) },
+      { label: t('Upload folder…'), shortcut: fmtKey('Mod+Shift+U'), onClick: () => pickUpload(true) },
+      '-',
+      { label: t('Refresh'), shortcut: fmtKey('Mod+R'), onClick: () => load(path) },
+      { label: t('Find files…'), shortcut: fmtKey('Mod+Shift+F'), onClick: () => setFindOpen(true) },
+      { label: t('Show folder sizes'), onClick: folderSizes },
+      { label: t('Run command…'), onClick: () => setRunOpen(true) },
+      { label: t('Terminal here'), onClick: () => props.onOpenTerminal(path) },
+      '-',
+      { label: t('Copy folder path'), onClick: () => copyText(path) },
+      { label: isBookmarked ? t('Remove bookmark') : t('Bookmark this folder'), shortcut: fmtKey('Mod+B'), onClick: () => toggleBookmark() },
+      { label: t('Sync a local folder here…'), onClick: () => setSyncOpen(true) },
+      { label: showHidden ? t('Hide hidden files') : t('Show hidden files'), shortcut: fmtKey('Mod+Shift+Period'), onClick: () => setShowHidden((v) => !v) },
+      { label: t('Select all'), shortcut: fmtKey('Mod+A'), onClick: () => setSelected(new Set(visible.map((x) => x.path))) }
+    ] satisfies (MenuItem | false | undefined)[])
+  }
+
+  /** Keys in the server pane (when not typing in a field). */
+  const onPaneKey = (e: React.KeyboardEvent): void => {
+    sel.onKeyDown(e)
+    if (e.defaultPrevented) return
+    if (isTyping(e.target) || (e.target as HTMLElement).closest('.modal-backdrop')) return
+    if (nav(e)) return
+    const one = selectedEntries.length === 1 ? selectedEntries[0] : undefined
+    const keys: [string, () => void][] = [
+      ['Enter', () => one && open(one)],
+      ['Mod+ArrowDown', () => one && open(one)],
+      ['Backspace', () => load(parentPath(path))],
+      ['Mod+ArrowUp', () => load(parentPath(path))],
+      ['Alt+ArrowUp', () => load(parentPath(path))],
+      [DELETE_KEY, () => deleteSel()],
+      ['F2', () => renameSel()],
+      ['Mod+Shift+N', newFolder],
+      ['Mod+Alt+N', newFile],
+      ['Mod+U', () => pickUpload(false)],
+      ['Mod+Shift+U', () => pickUpload(true)],
+      ['Mod+D', () => selectedEntries.length && downloadHere()],
+      ['Mod+E', () => one?.type === 'file' && openExternal(one)],
+      ['Mod+I', () => selectedEntries.length && setPermsFor(selectedEntries)],
+      ['Mod+Shift+C', () => copyText(selectedEntries.length ? selectedEntries.map((x) => x.path).join('\n') : path)],
+      ['Mod+F', () => (filterRef.current?.focus(), filterRef.current?.select())],
+      ['Mod+Shift+F', () => setFindOpen(true)],
+      ['Mod+L', () => editPath.current?.()],
+      ['Mod+Shift+Period', () => setShowHidden((v) => !v)],
+      ['Mod+B', () => toggleBookmark()]
+    ]
+    const hit = keys.find(([k]) => matches(e, k))
+    if (hit) {
+      e.preventDefault()
+      hit[1]()
+    }
+  }
+
   const onDrop = (e: React.DragEvent): void => {
     e.preventDefault()
     setDragOver(false)
@@ -290,7 +542,6 @@ export function FileBrowser(props: {
     startUpload(paths)
   }
 
-  const crumbs = path.split('/').filter(Boolean)
   const activeTransfers = Object.values(transfers)
 
   return (
@@ -308,8 +559,9 @@ export function FileBrowser(props: {
     )}
     <div
       className={`files remote-pane ${dragOver ? 'drag-over' : ''}`}
+      ref={paneRef}
       tabIndex={-1}
-      onKeyDown={sel.onKeyDown}
+      onKeyDown={onPaneKey}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes(LOCAL_DRAG)) {
           e.preventDefault()
@@ -331,30 +583,63 @@ export function FileBrowser(props: {
         <button className="btn btn-sm" title={`${t('Reload this folder')} (F5 / ${window.api.platform === 'darwin' ? '⌘R' : 'Ctrl+R'})`} onClick={() => load(path)} disabled={loading}>
           ⟳ {t('Refresh')}
         </button>
-        <form
-          className="path-form"
-          onSubmit={(e) => {
-            e.preventDefault()
-            load(pathInput)
-          }}
+        <PathBar path={path} crumbs={posixCrumbs(path)} onGo={(p) => load(p)} editRef={editPath} hint={`${t('Click to type a path')} (${fmtKey('Mod+L')})`} />
+        <button
+          className={`icon-btn bookmark-star ${isBookmarked ? 'on' : ''}`}
+          title={`${isBookmarked ? t('Remove bookmark') : t('Bookmark this folder')} (${fmtKey('Mod+B')})`}
+          onClick={() => toggleBookmark()}
         >
-          <input className="input mono" value={pathInput} onChange={(e) => setPathInput(e.target.value)} />
-        </form>
-        <input className="input filter" placeholder={t("Filter…")} value={filter} onChange={(e) => setFilter(e.target.value)} />
+          {isBookmarked ? '★' : '☆'}
+        </button>
+        <div className="dropdown">
+          <button className="btn btn-sm" onClick={() => setBmOpen((v) => !v)} title={t('Bookmarked folders')}>
+            ★ ▾
+          </button>
+          {bmOpen && (
+            <div className="dropdown-menu" onMouseLeave={() => setBmOpen(false)}>
+              {!bookmarks.length && <div className="muted small pad">{t('No bookmarks yet. Press ☆ to bookmark the current folder.')}</div>}
+              {bookmarks.map((b) => (
+                <div key={b} className="bookmark-row">
+                  <button
+                    className="mono"
+                    title={b}
+                    onClick={() => {
+                      setBmOpen(false)
+                      load(b)
+                    }}
+                  >
+                    {b}
+                  </button>
+                  <button className="icon-btn" title={t('Remove bookmark')} onClick={() => toggleBookmark(b)}>
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <input
+          className="input filter"
+          ref={filterRef}
+          placeholder={`${t('Filter…')} ${fmtKey('Mod+F')}`}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => {
+            // Esc clears the filter; ↓ moves into the list.
+            if (e.key === 'Escape' && filter) {
+              e.stopPropagation()
+              setFilter('')
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              paneRef.current?.focus()
+            }
+          }}
+        />
         <label className="check">
           <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> {t('Hidden')}
         </label>
       </div>
       <div className="toolbar toolbar-2">
-        <div className="crumbs">
-          <button onClick={() => load('/')}>/</button>
-          {crumbs.map((c, i) => (
-            <button key={i} onClick={() => load('/' + crumbs.slice(0, i + 1).join('/'))}>
-              {c}/
-            </button>
-          ))}
-        </div>
-        <div className="spacer" />
         <button className="btn btn-sm btn-primary" onClick={async () => startUpload(await api.local.pick(false))}>
           ⇪ {t("Upload files")}
         </button>
@@ -370,57 +655,89 @@ export function FileBrowser(props: {
         <button className="btn btn-sm" onClick={() => setRunOpen(true)}>
           ▶ {t("Run command")}
         </button>
+        <button className="btn btn-sm" onClick={() => setFindOpen(true)} title={t('Find files by name in this folder and below')}>
+          🔍 {t('Find')}
+        </button>
+        <button className="btn btn-sm" onClick={folderSizes} disabled={sizing} title={t('Show the size of each folder here (du)')}>
+          {sizing ? <Spinner /> : '⚖'} {t('Sizes')}
+        </button>
         <button className="btn btn-sm" onClick={() => props.onOpenTerminal(path)}>
           {t("Terminal here")}
         </button>
+        <button className="btn btn-sm" onClick={() => setSyncOpen(true)} title={t('Upload a local folder to the server every time a file in it is saved')}>
+          ⟲ {t('Sync folder')}
+        </button>
       </div>
+      {syncs.length > 0 && <SyncBar syncs={syncs} onStop={(id) => api.sync.stop(id)} onGo={(dir) => load(dir)} />}
 
-      {selectedEntries.length > 0 && (
-        <div className="selection-bar">
-          <span>{t('{n} selected', { n: selectedEntries.length })}</span>
-          {showLocal && (
-            <button
-              className="btn btn-xs btn-primary"
-              onClick={() => {
-                const l = localListing.current
-                if (l) downloadTo(selectedEntries.map((e) => e.path), l.path, new Set(l.entries.map((x) => x.name)))
-              }}
-            >
-              ← {t('Download to local')}
+      {/* Always shown, so selecting a row (the first click of a double-click) doesn't push the list down
+          and make the second click land on the row above. */}
+      <div className="selection-bar">
+        {selectedEntries.length > 0 ? (
+          <>
+            <span>{t('{n} selected', { n: selectedEntries.length })}</span>
+            {showLocal && (
+              <button
+                className="btn btn-xs btn-primary"
+                onClick={() => {
+                  const l = localListing.current
+                  if (l) downloadTo(selectedEntries.map((e) => e.path), l.path, new Set(l.entries.map((x) => x.name)))
+                }}
+              >
+                ← {t('Download to local')}
+              </button>
+            )}
+            <button className="btn btn-xs" onClick={() => download()}>
+              ⇩ {showLocal ? t('Save as…') : t('Download')}
             </button>
-          )}
-          <button className="btn btn-xs" onClick={download}>
-            ⇩ {showLocal ? t('Save as…') : t('Download')}
-          </button>
-          {selectedEntries.length === 1 && (
-            <button className="btn btn-xs" onClick={renameSel}>
-              {t("Rename")}
+            {selectedEntries.length === 1 && (
+              <button className="btn btn-xs" onClick={() => renameSel()} title="F2">
+                {t("Rename")}
+              </button>
+            )}
+            {selectedEntries.length === 1 && selectedEntries[0].type === 'file' && (
+              <button className="btn btn-xs" onClick={() => props.onOpenLog(selectedEntries[0].path)}>
+                {t("Open in Logs")}
+              </button>
+            )}
+            {selectedEntries.length === 1 && selectedEntries[0].type === 'dir' && (
+              <button className="btn btn-xs" onClick={() => props.onOpenLog(selectedEntries[0].path, true)}>
+                🔍 {t('Search logs in folder')}
+              </button>
+            )}
+            <button className="btn btn-xs" onClick={() => setPermsFor(selectedEntries)} title={`chmod / chown (${fmtKey('Mod+I')})`}>
+              {t('Permissions')}
             </button>
-          )}
-          {selectedEntries.length === 1 && selectedEntries[0].type === 'file' && (
-            <button className="btn btn-xs" onClick={() => props.onOpenLog(selectedEntries[0].path)}>
-              {t("Open in Logs")}
+            <button className="btn btn-xs" onClick={() => compress()}>
+              {t('Compress')}
             </button>
-          )}
-          {selectedEntries.length === 1 && selectedEntries[0].type === 'dir' && (
-            <button className="btn btn-xs" onClick={() => props.onOpenLog(selectedEntries[0].path, true)}>
-              🔍 {t('Search logs in folder')}
+            {selectedEntries.length === 1 && selectedEntries[0].type === 'file' && ARCHIVE_RE.test(selectedEntries[0].name) && (
+              <button className="btn btn-xs" onClick={() => extract(selectedEntries[0])}>
+                {t('Extract')}
+              </button>
+            )}
+            {selectedEntries.length === 1 && selectedEntries[0].type === 'file' && (
+              <button className="btn btn-xs" onClick={() => openExternal(selectedEntries[0])} title={t('Open on this computer; saving uploads it back')}>
+                ↗ {t('Open in editor')}
+              </button>
+            )}
+            <button className="btn btn-xs btn-danger" onClick={() => deleteSel()} title={fmtKey(window.api.platform === 'darwin' ? 'Mod+Backspace' : 'Delete')}>
+              {t("Delete")}
             </button>
-          )}
-          <button className="btn btn-xs btn-danger" onClick={deleteSel}>
-            {t("Delete")}
-          </button>
-          <button className="btn btn-xs" onClick={() => navigator.clipboard.writeText(selectedEntries.map((e) => e.path).join('\n'))}>
-            {t("Copy path")}
-          </button>
-        </div>
-      )}
+            <button className="btn btn-xs" onClick={() => navigator.clipboard.writeText(selectedEntries.map((e) => e.path).join('\n'))}>
+              {t("Copy path")}
+            </button>
+          </>
+        ) : (
+          <span className="muted small">{t('Select files to download, rename or delete them')}</span>
+        )}
+      </div>
 
       {afterUpload && <AfterUploadBar sid={sid} dir={afterUpload} onClose={() => setAfterUpload(null)} />}
 
       {error && <div className="banner banner-error">{error}</div>}
 
-      <div className="file-table-wrap">
+      <div className="file-table-wrap" onContextMenu={folderMenu}>
         <table className="table file-table">
           <thead>
             <tr>
@@ -433,7 +750,7 @@ export function FileBrowser(props: {
           </thead>
           <tbody>
             {path !== '/' && (
-              <tr onDoubleClick={() => load(parentPath(path))}>
+              <tr onDoubleClick={() => load(parentPath(path))} onContextMenu={folderMenu}>
                 <td colSpan={5} className="muted">
                   📁 ..
                 </td>
@@ -442,7 +759,9 @@ export function FileBrowser(props: {
             {visible.map((e) => (
               <tr
                 key={e.path}
+                data-path={e.path}
                 className={selected.has(e.path) ? 'selected' : ''}
+                onContextMenu={(ev) => rowMenu(ev, e)}
                 draggable={showLocal}
                 onDragStart={(ev) => {
                   const paths = selected.has(e.path) ? selectedEntries.map((x) => x.path) : [e.path]
@@ -458,7 +777,9 @@ export function FileBrowser(props: {
                   <span className="ficon">{e.type === 'dir' ? '📁' : e.type === 'link' ? '🔗' : '📄'}</span>
                   {e.name}
                 </td>
-                <td className="num muted">{e.type === 'dir' ? '' : fmtBytes(e.size)}</td>
+                <td className="num muted">
+                  {e.type === 'dir' ? (sizes?.dir === path && sizes.map[e.path] !== undefined ? <b className="dir-size">{fmtBytes(sizes.map[e.path])}</b> : '') : fmtBytes(e.size)}
+                </td>
                 <td className="muted">{fmtDate(e.mtime)}</td>
                 <td className="mono muted">{e.permissions}</td>
               </tr>
@@ -476,13 +797,15 @@ export function FileBrowser(props: {
       {editing && (
         <EditorModal
           path={editing.path}
+          line={editing.line}
           content={editing.content}
           dirty={editing.content !== editing.original}
+          original={editing.original}
           onChange={(content) => setEditing({ ...editing, content })}
           onSave={saveFile}
           onClose={async () => {
             if (editing.content !== editing.original) {
-              const ok = await ask({ title: t("Unsaved changes"), message: t("Discard your changes?"), confirmText: t("Discard"), danger: true })
+              const ok = await ask({ local: true, title: t("Unsaved changes"), message: t("Discard your changes?"), confirmText: t("Discard"), danger: true })
               if (!ok) return
             }
             setEditing(null)
@@ -490,11 +813,52 @@ export function FileBrowser(props: {
         />
       )}
       {runOpen && <RunCommandModal sid={sid} serverId={props.serverId} cwd={path} onClose={() => (setRunOpen(false), load(path))} />}
+      {permsFor && permsFor.length > 0 && <PermissionsModal sid={sid} entries={permsFor} onClose={() => setPermsFor(null)} onDone={() => load(path)} />}
+      {findOpen && <FindModal sid={sid} dir={path} onClose={() => setFindOpen(false)} onGo={(dir, select) => load(dir, select)} onOpenAt={(p, line) => void openAt(p, line)} />}
+      {preview && <ImagePreviewModal sid={sid} entry={preview} onClose={() => setPreview(null)} onDownload={() => downloadHere([preview])} />}
+      {syncOpen && (
+        <SyncModal
+          sid={sid}
+          remoteDir={path}
+          localDir={localListing.current?.path ?? ''}
+          onClose={() => setSyncOpen(false)}
+          onStarted={(transferId, localDir, remoteDir) => {
+            setSyncOpen(false)
+            if (transferId) setTransfers((tt) => ({ ...tt, [transferId]: newTransfer(transferId, 'up', { dir: remoteDir }) }))
+            toast(t('Syncing {dir}: every saved file is uploaded.', { dir: localDir }), 'success')
+          }}
+        />
+      )}
+      {conflict && <UploadConflictModal items={conflict.items} dir={conflict.dir} onChoose={conflict.resolve} />}
+      {envEditing && (
+        <EnvEditorModal
+          path={envEditing.path}
+          content={envEditing.content}
+          onClose={() => setEnvEditing(null)}
+          onRaw={(content) => {
+            setEnvEditing(null)
+            setEditing({ path: envEditing.path, content, original: envEditing.content })
+          }}
+          onSave={async (content) => {
+            try {
+              await api.sftp.write(sid, envEditing.path, content)
+              toast(t('Saved. Restart or reload the app (with --update-env) to use the new values.'), 'success')
+              setAfterUpload(parentPath(envEditing.path))
+              load(path)
+              return true
+            } catch (e) {
+              toast(errMsg(e), 'error')
+              return false
+            }
+          }}
+        />
+      )}
       {dragOver && <div className="drop-hint">{t('Drop to upload into {path}', { path })}</div>}
     </div>
       <TransferList
         transfers={activeTransfers}
         onToggleLog={(id) => setTransfers((x) => (x[id] ? { ...x, [id]: { ...x[id], showLog: !x[id].showLog } } : x))}
+        onRetry={retryTransfer}
         onClose={(id) =>
           setTransfers((x) => {
             const { [id]: _, ...rest } = x
@@ -509,13 +873,32 @@ export function FileBrowser(props: {
 
 function EditorModal(props: {
   path: string
+  /** Scroll to and select this line (1-based) when opened. */
+  line?: number
   content: string
+  /** Content as loaded / last saved, for "Review changes". */
+  original: string
   dirty: boolean
   onChange: (s: string) => void
   onSave: () => void
   onClose: () => void
 }): React.JSX.Element {
   const t = useT()
+  const [showDiff, setShowDiff] = useState(false)
+  const area = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const el = area.current
+    if (!el || !props.line) return
+    const lines = props.content.split('\n')
+    const n = Math.min(props.line, lines.length) - 1
+    const start = lines.slice(0, n).reduce((a, l) => a + l.length + 1, 0)
+    el.focus()
+    el.setSelectionRange(start, start + (lines[n]?.length ?? 0))
+    const lh = parseFloat(getComputedStyle(el).lineHeight) || 18
+    el.scrollTop = Math.max(0, n * lh - el.clientHeight / 3)
+    // Only when opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {
       e.preventDefault()
@@ -537,6 +920,11 @@ function EditorModal(props: {
         <>
           <span className="muted small">⌘/Ctrl + S to save</span>
           <div className="spacer" />
+          {(props.dirty || showDiff) && (
+            <button className="btn" onClick={() => setShowDiff((v) => !v)}>
+              {showDiff ? t('Back to editing') : t('Review changes')}
+            </button>
+          )}
           <button className="btn" onClick={props.onClose}>
             {t("Close")}
           </button>
@@ -546,7 +934,13 @@ function EditorModal(props: {
         </>
       }
     >
-      <textarea className="editor mono" spellCheck={false} value={props.content} onChange={(e) => props.onChange(e.target.value)} onKeyDown={onKeyDown} autoFocus />
+      {showDiff ? (
+        <div className="editor diff-wrap">
+          <DiffView before={props.original} after={props.content} />
+        </div>
+      ) : (
+        <textarea ref={area} className="editor mono" spellCheck={false} value={props.content} onChange={(e) => props.onChange(e.target.value)} onKeyDown={onKeyDown} autoFocus />
+      )}
     </Modal>
   )
 }
@@ -554,14 +948,18 @@ function EditorModal(props: {
 export function RunCommandModal(props: { sid: string; serverId: string; cwd?: string; initial?: string; onClose: () => void }): React.JSX.Element {
   const t = useT()
   const { ask, toast } = useUi()
+  const scope = useContext(ServerScope)
   const [cmd, setCmd] = useState(props.initial ?? '')
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<ExecResult | null>(null)
   const [err, setErr] = useState('')
   const [snippets, setSnippets] = useState<Snippet[]>([])
+  const [shared, setShared] = useState<Snippet[]>([])
+  const vars = useCommandVars()
 
   useEffect(() => {
     api.servers.list().then((all) => setSnippets(all.find((s) => s.id === props.serverId)?.snippets ?? []))
+    api.app.settings().then((s) => setShared(s.globalSnippets))
   }, [props.serverId])
 
   const saveSnippets = async (list: Snippet[]): Promise<void> => {
@@ -577,14 +975,30 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
     toast(t("Command saved for this server"), 'success')
   }
 
-  const run = async (command = cmd): Promise<void> => {
-    if (!command.trim()) return
-    setCmd(command)
+  const saveShared = async (): Promise<void> => {
+    if (!cmd.trim()) return
+    const name = await ask({ title: t('Save for all servers'), input: cmd.trim().slice(0, 40), placeholder: t('Name'), confirmText: t('Save') })
+    if (typeof name !== 'string' || !name.trim()) return
+    const s = await api.app.saveSettings({ globalSnippets: [...shared, { id: crypto.randomUUID(), name: name.trim(), command: cmd.trim() }] })
+    setShared(s.globalSnippets)
+    toast(t('Command saved for all servers'), 'success')
+  }
+
+  const run = async (template = cmd): Promise<void> => {
+    if (!template.trim()) return
+    // {{name}} blanks in a saved command are asked for first; the box keeps the template.
+    const command = await vars.fill(template)
+    if (command === null) return
+    if (scope?.production && RISKY_COMMAND.test(command)) {
+      const ok = await ask({ title: t('Risky command'), message: `$ ${command.trim()}`, confirmText: t('Run'), danger: true })
+      if (!ok) return
+    }
+    setCmd(template)
     setRunning(true)
     setErr('')
     setResult(null)
     try {
-      setResult(await api.ssh.exec(props.sid, command, props.cwd))
+      setResult(await api.ssh.run(props.sid, command, props.cwd))
     } catch (e) {
       setErr(errMsg(e))
     } finally {
@@ -604,7 +1018,7 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
                 className="snippet-x"
                 title={t("Delete")}
                 onClick={async () => {
-                  const ok = await ask({ title: t("Delete saved command"), message: t('Delete "{name}"?', { name: s.name }), confirmText: t("Delete"), danger: true })
+                  const ok = await ask({ local: true, title: t("Delete saved command"), message: t('Delete "{name}"?', { name: s.name }), confirmText: t("Delete"), danger: true })
                   if (ok) saveSnippets(snippets.filter((x) => x.id !== s.id))
                 }}
               >
@@ -613,6 +1027,16 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
             </span>
           ))}
           <span className="muted small">{t('click to fill · double-click to run')}</span>
+        </div>
+      )}
+      {shared.length > 0 && (
+        <div className="snippets">
+          <span className="muted small">{t('Shared')}:</span>
+          {shared.map((s) => (
+            <button key={s.id} className="chip" title={s.command} onClick={() => setCmd(s.command)} onDoubleClick={() => run(s.command)}>
+              {s.name}
+            </button>
+          ))}
         </div>
       )}
       <div className="input-row">
@@ -627,10 +1051,15 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
         <button className="btn" onClick={saveCurrent} disabled={!cmd.trim()} title={t("Save this command for this server")}>
           ☆ {t("Save")}
         </button>
+        <button className="btn" onClick={saveShared} disabled={!cmd.trim()} title={t('Save this command for all servers')}>
+          ☆ {t('All servers')}
+        </button>
         <button className="btn btn-primary" onClick={() => run()} disabled={running}>
           {running ? <Spinner /> : 'Run'}
         </button>
       </div>
+      {commandVars(cmd).length > 0 && <p className="muted small">{t('Blanks like {{app}} are asked for when it runs.')}</p>}
+      {vars.dialog}
       {err && <div className="banner banner-error">{err}</div>}
       {result && (
         <>

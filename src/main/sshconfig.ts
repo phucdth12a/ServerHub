@@ -159,6 +159,9 @@ export async function scan(path?: string): Promise<SshConfigScan> {
     if (identityFile?.endsWith('.pub') && existsSync(identityFile.slice(0, -4))) identityFile = identityFile.slice(0, -4)
 
     const proxy = opt.get('proxyjump') || opt.get('proxycommand')
+    // One ProxyJump hop maps onto "Connect through". Chains (a,b) and ProxyCommand don't.
+    const pj = opt.get('proxyjump')
+    const jump = pj && pj.toLowerCase() !== 'none' && !pj.includes(',') ? pj.replace(/^ssh:\/\//, '') : undefined
     const match = existing.find((s) => s.host === host && Number(s.port) === port && s.username === user)
     hosts.push({
       alias,
@@ -168,6 +171,7 @@ export async function scan(path?: string): Promise<SshConfigScan> {
       identityFile,
       keyStatus: identityFile ? await keyStatus(identityFile) : 'none',
       proxy: proxy && proxy.toLowerCase() !== 'none' ? proxy : undefined,
+      jump,
       existingId: match?.id,
       existingName: match?.name
     })

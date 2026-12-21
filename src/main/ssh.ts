@@ -1,11 +1,12 @@
 import { dialog, BrowserWindow, type WebContents } from 'electron'
+import { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fsp } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { posix } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper, type Stats } from 'ssh2'
-import type { ExecResult, LogSearchOptions, LogSearchResult, Pm2BatchResult, Pm2Process, RemoteEntry, SessionInfo, TransferLogEntry, TransferProgress } from '../shared/types'
+import type { ConflictPolicy, ConnectionTest, ExecResult, FindResult, GrepHit, ServerProfileInput, LogSearchOptions, LogSearchResult, Pm2BatchResult, Pm2Process, RemoteEntry, SessionInfo, SessionState, TransferLogEntry, TransferProgress } from '../shared/types'
 import { store } from './store'
 
 /** POSIX single-quote escaping for shell arguments. */
@@ -27,14 +28,47 @@ interface Session {
   id: string
   serverId: string
   client: Client
+  /** Jump hosts this connection goes through (ProxyJump), outermost first. */
+  hops: Client[]
   sftp?: SFTPWrapper
   envSetup: string
   home: string
   owner: WebContents
   channels: Map<string, ClientChannel>
+  /** False while the connection is down and being re-established. */
+  ready: boolean
+  /** Set by disconnect(): stops any reconnect attempt. */
+  ended: boolean
+  attempt: number
+  retryTimer?: ReturnType<typeof setTimeout>
 }
 
 const sessions = new Map<string, Session>()
+
+/**
+ * Session lifecycle for other main-process modules (tunnels, alerts):
+ * 'state' (SessionState, serverId) and 'ended' (sessionId) after disconnect().
+ */
+export const sessionEvents = new EventEmitter()
+
+/** Record an action in the per-server history. */
+export function logActivity(sessionId: string, action: string, detail?: string, ok?: boolean): void {
+  const s = sessions.get(sessionId)
+  if (s) store.logActivity({ serverId: s.serverId, action, detail, ok })
+}
+
+/** The live ssh2 client of a session (for port forwarding). */
+export function clientOf(sessionId: string): Client {
+  return get(sessionId).client
+}
+
+export function sessionIds(): string[] {
+  return [...sessions.keys()]
+}
+
+export function isReady(sessionId: string): boolean {
+  return !!sessions.get(sessionId)?.ready
+}
 
 /** Which saved server a session belongs to. */
 export function sessionServerId(sessionId: string): string {
@@ -44,6 +78,7 @@ export function sessionServerId(sessionId: string): string {
 function get(sessionId: string): Session {
   const s = sessions.get(sessionId)
   if (!s) throw new Error('Session is not connected (it may have been closed). Reconnect and try again.')
+  if (!s.ready) throw new Error('Connection lost, reconnecting… Try again in a moment.')
   return s
 }
 
@@ -80,10 +115,29 @@ async function confirmHostKey(serverName: string, host: string, fp: string, prev
   return res.response === 1
 }
 
-export async function connect(serverId: string, owner: WebContents): Promise<SessionInfo> {
+/** Wait between reconnect attempts; the last value repeats. */
+const RETRY_MS = [1000, 2000, 5000, 10000, 20000, 30000]
+const MAX_ATTEMPTS = 30 // about a quarter of an hour
+
+export type FullProfile = NonNullable<ReturnType<typeof store.getWithSecrets>>
+
+async function connectConfig(serverId: string): Promise<{ config: ConnectConfig; profile: FullProfile }> {
   const profile = store.getWithSecrets(serverId)
   if (!profile) throw new Error('Server not found')
+  const config = await buildConfig(profile, (fp, verify) => {
+    if (profile.hostFingerprint === fp) return verify(true)
+    confirmHostKey(profile.name, profile.host, fp, profile.hostFingerprint)
+      .then((ok) => {
+        if (ok) store.setFingerprint(serverId, fp)
+        verify(ok)
+      })
+      .catch(() => verify(false))
+  })
+  return { config, profile }
+}
 
+/** ssh2 options for a profile; checkHost decides about the server's host key fingerprint. */
+async function buildConfig(profile: FullProfile, checkHost: (fp: string, verify: (ok: boolean) => void) => void): Promise<ConnectConfig> {
   const config: ConnectConfig = {
     host: profile.host,
     port: profile.port || 22,
@@ -91,18 +145,8 @@ export async function connect(serverId: string, owner: WebContents): Promise<Ses
     readyTimeout: 20000,
     keepaliveInterval: 15000,
     keepaliveCountMax: 4,
-    hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => {
-      const fp = fingerprint(key)
-      if (profile.hostFingerprint === fp) return verify(true)
-      confirmHostKey(profile.name, profile.host, fp, profile.hostFingerprint)
-        .then((ok) => {
-          if (ok) store.setFingerprint(serverId, fp)
-          verify(ok)
-        })
-        .catch(() => verify(false))
-    }
+    hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => checkHost(fingerprint(key), verify)
   }
-
   if (profile.authType === 'password') {
     config.password = profile.secret ?? ''
     config.tryKeyboard = true
@@ -111,59 +155,289 @@ export async function connect(serverId: string, owner: WebContents): Promise<Ses
     else if (profile.privateKeyPath) {
       const p = profile.privateKeyPath.replace(/^~(?=$|[\\/])/, process.env.HOME ?? process.env.USERPROFILE ?? '~')
       config.privateKey = await fsp.readFile(p)
-    } else throw new Error('No private key configured for this server')
+    } else throw new Error(`${profile.name}: no private key configured`)
     if (profile.secret) config.passphrase = profile.secret
+  }
+  return config
+}
+
+/**
+ * Open an authenticated client to a saved server, going through its jump server first if it has one
+ * (recursively, so chains work). Resolves with the client and the jump clients to close with it.
+ */
+async function openClient(serverId: string, chain: string[] = []): Promise<{ client: Client; hops: Client[] }> {
+  if (chain.includes(serverId) || chain.length > 5) throw new Error('Jump server loop: check the "Connect through" settings')
+  const { config, profile } = await connectConfig(serverId)
+  return openWithConfig(config, profile, chain, serverId)
+}
+
+/** Connect with prepared options (through the profile's jump server, if any). */
+async function openWithConfig(config: ConnectConfig, profile: FullProfile, chain: string[], selfId: string): Promise<{ client: Client; hops: Client[] }> {
+  let hops: Client[] = []
+  if (profile.jumpServerId) {
+    let jump: { client: Client; hops: Client[] }
+    try {
+      jump = await openClient(profile.jumpServerId, [...chain, selfId])
+    } catch (e) {
+      const m = (e as Error).message
+      throw new Error(m.startsWith('Jump server') ? m : `Jump server: ${m}`)
+    }
+    hops = [...jump.hops, jump.client]
+    try {
+      config.sock = await new Promise<ClientChannel>((res, rej) =>
+        jump.client.forwardOut('127.0.0.1', 0, profile.host, profile.port || 22, (err, ch) => (err ? rej(err) : res(ch)))
+      )
+    } catch (e) {
+      for (const h of hops) h.end()
+      throw new Error(`Jump server cannot reach ${profile.host}:${profile.port || 22}: ${(e as Error).message}`)
+    }
   }
 
   const client = new Client()
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-    client
-      .on('keyboard-interactive', (_name, _instr, _lang, prompts, finish) => {
-        finish(prompts.map(() => profile.secret ?? ''))
-      })
-      .once('ready', () => {
-        settled = true
-        resolve()
-      })
-      .once('error', (err) => {
-        if (settled) return
-        settled = true
-        const msg = /All configured authentication methods failed/i.test(err.message)
-          ? 'Authentication failed: wrong username, password or key.'
-          : /hostVerifier|host denied/i.test(err.message)
-            ? 'Host key was not trusted, connection cancelled.'
-            : err.message
-        reject(new Error(msg))
-      })
-    try {
-      client.connect(config)
-    } catch (e) {
-      reject(e instanceof Error && /passphrase|parse/i.test(e.message)
-        ? new Error(`Cannot read private key: ${e.message}`)
-        : e)
-    }
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      client
+        .on('keyboard-interactive', (_name, _instr, _lang, prompts, finish) => {
+          finish(prompts.map(() => profile.secret ?? ''))
+        })
+        .once('ready', () => {
+          settled = true
+          resolve()
+        })
+        .once('error', (err) => {
+          if (settled) return
+          settled = true
+          const msg = /All configured authentication methods failed/i.test(err.message)
+            ? 'Authentication failed: wrong username, password or key.'
+            : /hostVerifier|host denied/i.test(err.message)
+              ? 'Host key was not trusted, connection cancelled.'
+              : err.message
+          // Keep ssh2's code / level so callers (connection test) can tell the causes apart.
+          reject(Object.assign(new Error(chain.length ? `${profile.name}: ${msg}` : msg), { code: (err as { code?: string }).code, level: (err as { level?: string }).level }))
+        })
+      try {
+        client.connect(config)
+      } catch (e) {
+        reject(e instanceof Error && /passphrase|parse|decrypt|integrity/i.test(e.message) ? Object.assign(new Error(`Cannot read private key: ${e.message}`), { level: 'key' }) : e)
+      }
+    })
+  } catch (e) {
+    for (const h of hops) h.end()
+    throw e
+  }
+  client.on('error', () => {
+    /* surfaced through 'close' */
   })
+  // Losing a jump host takes the inner connection down too.
+  client.on('close', () => {
+    for (const h of hops) h.end()
+  })
+  return { client, hops }
+}
 
+function pushState(s: Session, st: Omit<SessionState, 'sessionId'>): void {
+  const state: SessionState = { sessionId: s.id, ...st }
+  send(s, 'session:state', state)
+  sessionEvents.emit('state', state, s.serverId)
+}
+
+/** Wire a fresh client into the session: when it drops unexpectedly, start reconnecting. */
+function attach(s: Session, client: Client, hops: Client[]): void {
+  s.client = client
+  s.hops = hops
+  s.sftp = undefined
+  s.ready = true
+  s.attempt = 0
+  client.on('close', () => {
+    if (s.client !== client || s.ended || !sessions.has(s.id)) return
+    s.ready = false
+    s.sftp = undefined
+    s.channels.clear() // their own 'close' events already told the renderer
+    scheduleReconnect(s)
+  })
+}
+
+function scheduleReconnect(s: Session, error?: string): void {
+  if (s.ended) return
+  if (s.attempt >= MAX_ATTEMPTS) {
+    sessions.delete(s.id)
+    pushState(s, { state: 'closed', error })
+    send(s, 'session:closed', s.id)
+    return
+  }
+  const wait = RETRY_MS[Math.min(s.attempt, RETRY_MS.length - 1)]
+  s.attempt++
+  pushState(s, { state: 'reconnecting', attempt: s.attempt, retryIn: wait, error })
+  clearTimeout(s.retryTimer)
+  s.retryTimer = setTimeout(() => void tryReconnect(s), wait)
+}
+
+async function tryReconnect(s: Session): Promise<void> {
+  if (s.ended) return
+  try {
+    const { client, hops } = await openClient(s.serverId)
+    if (s.ended) {
+      client.end()
+      return
+    }
+    attach(s, client, hops)
+    pushState(s, { state: 'connected' })
+  } catch (e) {
+    scheduleReconnect(s, (e as Error).message)
+  }
+}
+
+/** Retry right away (e.g. the user pressed "Reconnect now", or the computer woke from sleep). */
+export function reconnectNow(sessionId: string): void {
+  const s = sessions.get(sessionId)
+  if (!s || s.ready || s.ended) return
+  clearTimeout(s.retryTimer)
+  void tryReconnect(s)
+}
+
+/**
+ * After sleep or a network change: sessions still marked ready may sit on a dead TCP connection that
+ * keepalive would only notice in about a minute. Probe each one; drop the dead ones so they reconnect now.
+ */
+export function reconnectAllNow(): void {
+  for (const s of sessions.values()) {
+    if (!s.ready) {
+      reconnectNow(s.id)
+      continue
+    }
+    const client = s.client
+    exec(s.id, 'true', { timeoutMs: 8000 }).catch(() => {
+      if (s.client === client && s.ready) client.destroy()
+    })
+  }
+}
+
+/**
+ * Try a profile (possibly unsaved) without opening a session: connect, log in, run one command, close.
+ * Fields left out of `input` (secret, pasted key) fall back to what is stored for input.id.
+ */
+export async function testConnection(input: ServerProfileInput): Promise<ConnectionTest> {
+  const stored = input.id ? store.getWithSecrets(input.id) : undefined
+  const sameHost = stored && stored.host === input.host && Number(stored.port) === Number(input.port)
+  const profile: FullProfile = {
+    ...(stored ?? {}),
+    ...input,
+    id: input.id ?? 'unsaved',
+    port: Number(input.port) || 22,
+    secret: input.secret !== undefined ? input.secret : stored?.secret,
+    keyText: input.privateKeyText !== undefined ? input.privateKeyText || undefined : input.privateKeyPath ? undefined : stored?.keyText,
+    hostFingerprint: sameHost ? stored?.hostFingerprint : undefined
+  }
+  if (profile.keyText) profile.privateKeyPath = undefined
+  let seen: string | undefined
+  const t0 = Date.now()
+  let opened: { client: Client; hops: Client[] } | undefined
+  try {
+    const config = await buildConfig(profile, (fp, verify) => {
+      seen = fp
+      if (profile.hostFingerprint === fp) return verify(true)
+      // Same question as a real connection: the password is only sent to a host the user trusts.
+      confirmHostKey(profile.name || profile.host, profile.host, fp, profile.hostFingerprint)
+        .then((ok) => {
+          // A saved server keeps the trusted key; a new one gets it when the form is saved.
+          if (ok && input.id && sameHost) store.setFingerprint(input.id, fp)
+          verify(ok)
+        })
+        .catch(() => verify(false))
+    }).catch((e: Error) => {
+      throw Object.assign(new Error(e.message), { level: /ENOENT|no such file/i.test(e.message) ? 'keyfile' : 'key' })
+    })
+    opened = await openWithConfig(config, profile, [], profile.id)
+    const ms = Date.now() - t0
+    const out = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('The server did not answer a command within 10 s')), 10000)
+      opened!.client.exec('id -un; uname -sr; (id -u | grep -qx 0 && echo ROOT) || (sudo -n true 2>/dev/null && echo SUDO_OK) || true', (err, ch) => {
+        if (err) return (clearTimeout(timer), reject(err))
+        let buf = ''
+        ch.on('data', (d: Buffer) => (buf += d.toString()))
+        ch.stderr.on('data', () => undefined)
+        ch.on('close', () => (clearTimeout(timer), resolve(buf)))
+      })
+    })
+    const [user, system, flag] = out.split('\n').map((x) => x.trim())
+    return {
+      ok: true,
+      ms,
+      user,
+      system,
+      sudo: flag === 'ROOT' ? 'root' : flag === 'SUDO_OK' ? 'sudo' : 'none',
+      fingerprint: seen,
+      newFingerprint: !!seen && seen !== profile.hostFingerprint
+    }
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t0, reason: explainConnectError(e), detail: (e as Error).message, fingerprint: seen }
+  } finally {
+    if (opened) {
+      opened.client.end()
+      for (const h of opened.hops) h.end()
+    }
+  }
+}
+
+/** Run one command over a short-lived connection to a saved server (no session needed). */
+export async function execOnce(serverId: string, command: string, timeoutMs = 30000): Promise<ExecResult> {
+  const { client, hops } = await openClient(serverId)
+  try {
+    return await new Promise<ExecResult>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Command timed out')), timeoutMs)
+      client.exec(command, (err, ch) => {
+        if (err) return (clearTimeout(timer), reject(err))
+        let stdout = ''
+        let stderr = ''
+        ch.on('data', (d: Buffer) => (stdout += d.toString()))
+        ch.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+        ch.on('close', (code: number | null) => (clearTimeout(timer), resolve({ stdout, stderr, code })))
+      })
+    })
+  } finally {
+    client.end()
+    for (const h of hops) h.end()
+  }
+}
+
+/** Sort a connection error into a cause the UI can explain. */
+function explainConnectError(e: unknown): ConnectionTest['reason'] {
+  const err = e as Error & { code?: string; level?: string }
+  const m = err.message ?? ''
+  if (/^Jump server/.test(m)) return 'jump'
+  if (err.level === 'keyfile') return 'keyfile'
+  if (/passphrase|bad decrypt|integrity check/i.test(m)) return 'passphrase'
+  if (err.level === 'key' || /Cannot read private key|Cannot parse privateKey/i.test(m)) return 'key'
+  if (/host key was not trusted/i.test(m)) return 'hostkey'
+  if (err.level === 'client-authentication' || /authentication failed/i.test(m)) return 'auth'
+  if (err.code === 'ECONNREFUSED') return 'refused'
+  if (err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN') return 'dns'
+  if (err.code === 'EHOSTUNREACH' || err.code === 'ENETUNREACH' || err.code === 'EHOSTDOWN') return 'unreachable'
+  if (err.level === 'client-timeout' || err.code === 'ETIMEDOUT' || /timed out/i.test(m)) return 'timeout'
+  if (err.code === 'ECONNRESET' || /handshake|kex|no matching/i.test(m)) return 'handshake'
+  return 'other'
+}
+
+export async function connect(serverId: string, owner: WebContents): Promise<SessionInfo> {
+  const { client, hops } = await openClient(serverId)
+  const profile = store.getWithSecrets(serverId)!
   const session: Session = {
     id: randomUUID(),
     serverId,
     client,
+    hops,
     envSetup: profile.envSetup ?? '',
     home: '/',
     owner,
-    channels: new Map()
+    channels: new Map(),
+    ready: true,
+    ended: false,
+    attempt: 0
   }
   sessions.set(session.id, session)
-
-  client.on('close', () => {
-    if (!sessions.has(session.id)) return
-    sessions.delete(session.id)
-    send(session, 'session:closed', session.id)
-  })
-  client.on('error', () => {
-    /* surfaced through 'close' */
-  })
+  attach(session, client, hops)
+  pushState(session, { state: 'connected' })
 
   try {
     session.home = await realpath(session, '.')
@@ -176,9 +450,13 @@ export async function connect(serverId: string, owner: WebContents): Promise<Ses
 export function disconnect(sessionId: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
+  s.ended = true
+  clearTimeout(s.retryTimer)
   sessions.delete(sessionId)
   for (const ch of s.channels.values()) ch.close()
   s.client.end()
+  for (const h of s.hops) h.end()
+  sessionEvents.emit('ended', sessionId)
 }
 
 export function disconnectAllFor(owner: WebContents): void {
@@ -198,15 +476,21 @@ function wrap(s: Session, command: string, cwd?: string): string {
 export function exec(sessionId: string, command: string, opts: { cwd?: string; timeoutMs?: number; input?: string } = {}): Promise<ExecResult> {
   const s = get(sessionId)
   return new Promise((resolve, reject) => {
+    // The timer starts before the channel opens: on a dead connection the open itself never answers.
+    let channel: ClientChannel | undefined
+    const timer = setTimeout(() => {
+      channel?.close()
+      reject(new Error(`Command timed out after ${(opts.timeoutMs ?? 60000) / 1000}s`))
+    }, opts.timeoutMs ?? 60000)
     s.client.exec(wrap(s, command, opts.cwd), (err, ch) => {
-      if (err) return reject(err)
+      if (err) {
+        clearTimeout(timer)
+        return reject(err)
+      }
+      channel = ch
       const out: Buffer[] = []
       const errOut: Buffer[] = []
       let code: number | null = null
-      const timer = setTimeout(() => {
-        ch.close()
-        reject(new Error(`Command timed out after ${(opts.timeoutMs ?? 60000) / 1000}s`))
-      }, opts.timeoutMs ?? 60000)
       ch.on('data', (d: Buffer) => out.push(d))
       ch.stderr.on('data', (d: Buffer) => errOut.push(d))
       ch.on('exit', (c: number | null) => (code = c))
@@ -289,13 +573,39 @@ export function shellResize(sessionId: string, shellId: string, cols: number, ro
 
 // ---------------------------------------------------------------- SFTP
 
+/**
+ * Requests waiting on each SFTP channel. When the connection dies ssh2 never calls their callbacks,
+ * which left transfers frozen forever; failing them on close lets the transfer report the error.
+ */
+const pendingCalls = new WeakMap<SFTPWrapper, Set<(e: Error) => void>>()
+
+/** Run one SFTP request, failing it if the channel closes before the server answers. */
+function call<T = void>(w: SFTPWrapper, fn: (cb: (e?: Error | null, r?: T) => void) => void): Promise<T> {
+  return new Promise<T>((res, rej) => {
+    const waiting = pendingCalls.get(w)
+    if (!waiting) return rej(new Error('Connection lost'))
+    waiting.add(rej)
+    fn((e, r) => {
+      waiting.delete(rej)
+      if (e) rej(e)
+      else res(r as T)
+    })
+  })
+}
+
 function sftp(s: Session): Promise<SFTPWrapper> {
   if (s.sftp) return Promise.resolve(s.sftp)
   return new Promise((resolve, reject) => {
     s.client.sftp((err, w) => {
       if (err) return reject(err)
       s.sftp = w
-      w.on('close', () => (s.sftp = undefined))
+      pendingCalls.set(w, new Set())
+      w.on('close', () => {
+        s.sftp = undefined
+        const waiting = pendingCalls.get(w)
+        pendingCalls.delete(w)
+        for (const fail of waiting ?? []) fail(new Error('Connection lost'))
+      })
       resolve(w)
     })
   })
@@ -306,7 +616,7 @@ function realpath(s: Session, p: string): Promise<string> {
 }
 
 function stat(w: SFTPWrapper, p: string): Promise<Stats> {
-  return new Promise((res, rej) => w.stat(p, (e, st) => (e ? rej(e) : res(st))))
+  return call<Stats>(w, (cb) => w.stat(p, cb))
 }
 
 function typeOf(mode: number): RemoteEntry['type'] {
@@ -368,6 +678,19 @@ export async function readFile(sessionId: string, path: string, maxBytes = 5 * 1
   return new Promise((res, rej) => w.readFile(path, (e, buf) => (e ? rej(e) : res(buf.toString('utf8')))))
 }
 
+/** A small binary file (an image to preview) as base64. */
+export async function readBase64(sessionId: string, path: string, maxBytes = 15 * 1024 * 1024): Promise<string> {
+  const w = await sftp(get(sessionId))
+  const st = await stat(w, path)
+  if (st.size > maxBytes) throw new Error(`File is ${(st.size / 1024 / 1024).toFixed(1)} MB, too large to preview. Download it instead.`)
+  return new Promise((res, rej) => w.readFile(path, (e, buf) => (e ? rej(e) : res(buf.toString('base64')))))
+}
+
+/** Is this name skipped by an ignore list? Entries are names ("node_modules") or "*.ext" patterns. */
+export function ignored(name: string, ignore: string[]): boolean {
+  return ignore.some((p) => (p.startsWith('*.') ? name.endsWith(p.slice(1)) : name === p))
+}
+
 export async function writeFile(sessionId: string, path: string, content: string, mode?: number): Promise<void> {
   const w = await sftp(get(sessionId))
   await new Promise<void>((res, rej) => w.writeFile(path, content, mode === undefined ? {} : { mode }, (e) => (e ? rej(e) : res())))
@@ -390,15 +713,140 @@ export async function remove(sessionId: string, path: string): Promise<void> {
   if (r.code !== 0) throw new Error(r.stderr || `rm exited with ${r.code}`)
 }
 
+/** Change permissions. Recursive goes through `chmod -R` (one command instead of a request per file). */
+export async function chmod(sessionId: string, paths: string[], mode: number, recursive: boolean): Promise<void> {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) throw new Error('Invalid mode')
+  const oct = mode.toString(8)
+  if (recursive) {
+    const r = await exec(sessionId, `chmod -R -- ${oct} ${paths.map(q).join(' ')}`)
+    logActivity(sessionId, 'chmod -R', `${oct} ${paths.join(', ')}`, r.code === 0)
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `chmod exited with ${r.code}`)
+    return
+  }
+  const w = await sftp(get(sessionId))
+  for (const p of paths) await call(w, (cb) => w.chmod(p, mode, cb)).catch((e: Error) => {
+    throw new Error(`${p}: ${e.message}`)
+  })
+  logActivity(sessionId, 'chmod', `${oct} ${paths.join(', ')}`, true)
+}
+
+/** Change owner and/or group (`user`, `user:group` or `:group`). Usually needs root. */
+export async function chown(sessionId: string, paths: string[], owner: string, recursive: boolean, asRoot: (script: string) => Promise<ExecResult>): Promise<void> {
+  if (!/^[A-Za-z0-9_.-]*(:[A-Za-z0-9_.-]*)?$/.test(owner) || !owner.replace(':', '')) throw new Error('Owner must look like user, user:group or :group')
+  const r = await asRoot(`chown ${recursive ? '-R ' : ''}-- ${q(owner)} ${paths.map(q).join(' ')} 2>&1`)
+  logActivity(sessionId, 'chown', `${owner} ${paths.join(', ')}`, r.code === 0)
+  if (r.code !== 0) throw new Error((r.stdout + r.stderr).trim() || `chown exited with ${r.code}`)
+}
+
+/** Pack items of one folder into an archive in that folder. Returns the archive path. */
+export async function archive(sessionId: string, dir: string, names: string[], archiveName: string, format: 'tar.gz' | 'zip'): Promise<string> {
+  if (!names.length) throw new Error('Nothing selected')
+  if (!archiveName || archiveName.includes('/')) throw new Error('Invalid archive name')
+  const target = posix.join(dir, archiveName)
+  // ./name keeps names that start with - from being read as options (zip has no --).
+  const list = names.map((n) => q(`./${n}`)).join(' ')
+  const cmd =
+    format === 'zip'
+      ? `command -v zip >/dev/null 2>&1 || { echo "zip is not installed on the server; use .tar.gz" >&2; exit 3; }; zip -qr -y ${q(target)} ${list}`
+      : `tar -czf ${q(target)} ${list}`
+  const r = await exec(sessionId, cmd, { cwd: dir, timeoutMs: 3600000 })
+  logActivity(sessionId, 'compress', target, r.code === 0)
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `exit code ${r.code}`)
+  return target
+}
+
+/** Extract an archive into a folder (created if needed). Supports tar(.gz/.bz2/.xz), .tgz, .zip, .gz. */
+export async function extract(sessionId: string, file: string, destDir: string): Promise<void> {
+  const name = posix.basename(file).toLowerCase()
+  let cmd: string
+  if (/\.(tar(\.(gz|bz2|xz|zst))?|tgz|tbz2?|txz)$/.test(name)) cmd = `tar -xf ${q(file)} -C ${q(destDir)}`
+  else if (name.endsWith('.zip'))
+    cmd = `command -v unzip >/dev/null 2>&1 || { echo "unzip is not installed on the server" >&2; exit 3; }; unzip -o -q ${q(file)} -d ${q(destDir)}`
+  else if (name.endsWith('.gz')) cmd = `gunzip -c ${q(file)} > ${q(posix.join(destDir, posix.basename(file).replace(/\.gz$/i, '')))}`
+  else throw new Error('Unsupported archive type (tar, tar.gz, tgz, zip, gz)')
+  const r = await exec(sessionId, `mkdir -p -- ${q(destDir)} && ${cmd}`, { timeoutMs: 3600000 })
+  logActivity(sessionId, 'extract', `${file} → ${destDir}`, r.code === 0)
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `exit code ${r.code}`)
+}
+
+/** Find files and folders by name (case-insensitive, `*` wildcards) under a folder. */
+export async function findFiles(sessionId: string, dir: string, pattern: string, limit = 500): Promise<{ results: FindResult[]; truncated: boolean }> {
+  const p = pattern.trim()
+  if (!p) throw new Error('Enter part of a file name')
+  const glob = /[*?[]/.test(p) ? p : `*${p}*`
+  const max = Math.max(1, Math.min(5000, limit))
+  // Skip the usual huge folders; -xdev keeps it on one filesystem (no /proc, network mounts…).
+  const base = `find ${q(dir)} -xdev \\( -name node_modules -o -name .git -o -name .cache \\) -prune -o -iname ${q(glob)}`
+  // GNU find prints type and size itself; busybox / BSD find have no -printf, so ask the shell instead.
+  const script = [
+    "if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then",
+    `  ${base} -printf '%y\\t%s\\t%p\\n' 2>/dev/null`,
+    'else',
+    `  ${base} -print 2>/dev/null | while IFS= read -r p; do`,
+    '    if [ -L "$p" ]; then printf \'l\\t0\\t%s\\n\' "$p"',
+    '    elif [ -d "$p" ]; then printf \'d\\t0\\t%s\\n\' "$p"',
+    '    else printf \'f\\t%s\\t%s\\n\' "$(wc -c < "$p" 2>/dev/null | tr -d \' \')" "$p"; fi',
+    '  done',
+    `fi | head -n ${max + 1}`
+  ].join('\n')
+  const r = await exec(sessionId, script, { timeoutMs: 120000 })
+  const lines = r.stdout.split('\n').filter(Boolean)
+  const results: FindResult[] = lines.slice(0, max).map((l) => {
+    const [y, size, ...rest] = l.split('\t')
+    return { type: y === 'd' ? 'dir' : y === 'f' ? 'file' : y === 'l' ? 'link' : 'other', size: Number(size) || 0, path: rest.join('\t') }
+  })
+  return { results, truncated: lines.length > max }
+}
+
+/** Lines containing text in the files under dir (grep -r), skipping binaries and the usual huge folders. */
+export async function grepFiles(
+  sessionId: string,
+  dir: string,
+  text: string,
+  opts: { regex?: boolean; caseSensitive?: boolean; include?: string } = {},
+  limit = 500
+): Promise<{ results: GrepHit[]; truncated: boolean }> {
+  if (!text) throw new Error('Enter the text to look for')
+  const max = Math.max(1, Math.min(5000, limit))
+  const flags = ['-rnI', opts.regex ? '-E' : '-F', opts.caseSensitive ? '' : '-i'].filter(Boolean).join(' ')
+  const skip = ['node_modules', '.git', '.cache', 'vendor', 'dist', '.next'].map((d) => `--exclude-dir=${d}`).join(' ')
+  const include = (opts.include ?? '')
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map((g) => `--include=${q(g)}`)
+    .join(' ')
+  // At most 20 hits per file so one huge file does not fill the list; long lines are cut.
+  const script = `grep ${flags} -m 20 ${skip} ${include} -e ${q(text)} -- ${q(dir)} 2>/dev/null | head -n ${max + 1} | cut -c1-600; exit 0`
+  const r = await exec(sessionId, script, { timeoutMs: 180000 })
+  const lines = r.stdout.split('\n').filter(Boolean)
+  const results: GrepHit[] = []
+  for (const l of lines.slice(0, max)) {
+    const m = /^(.+?):(\d+):(.*)$/.exec(l)
+    if (m) results.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 400) })
+  }
+  return { results, truncated: lines.length > max }
+}
+
+/** Size of each folder (and file) directly inside dir, in bytes. */
+export async function dirSizes(sessionId: string, dir: string): Promise<Record<string, number>> {
+  const r = await exec(sessionId, `cd ${q(dir)} && du -sk -- * .[!.]* ..?* 2>/dev/null; true`, { timeoutMs: 300000 })
+  const out: Record<string, number> = {}
+  for (const l of r.stdout.split('\n')) {
+    const m = /^(\d+)\t(.+)$/.exec(l)
+    if (m) out[posix.join(dir, m[2])] = Number(m[1]) * 1024
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- transfers
 
-async function walkLocal(root: string): Promise<{ abs: string; rel: string; dir: boolean }[]> {
+async function walkLocal(root: string, ignore: string[] = []): Promise<{ abs: string; rel: string; dir: boolean }[]> {
   const st = await fsp.stat(root)
   if (!st.isDirectory()) return [{ abs: root, rel: basename(root), dir: false }]
   const out: { abs: string; rel: string; dir: boolean }[] = [{ abs: root, rel: basename(root), dir: true }]
   const walk = async (abs: string, rel: string): Promise<void> => {
     for (const ent of await fsp.readdir(abs, { withFileTypes: true })) {
-      if (ent.name === '.DS_Store') continue
+      if (ent.name === '.DS_Store' || ignored(ent.name, ignore)) continue
       const a = join(abs, ent.name)
       const r = `${rel}/${ent.name}`
       if (ent.isDirectory()) {
@@ -411,37 +859,246 @@ async function walkLocal(root: string): Promise<{ abs: string; rel: string; dir:
   return out
 }
 
-/** Files transferred at the same time. Many small files are bound by round trips, not bandwidth. */
-const PARALLEL_FILES = 8
-const transferTokens = new Map<string, { cancelled: boolean }>()
+/**
+ * Files transferred at the same time, in two lanes: a few workers take the biggest files and keep the
+ * link busy, while many take the small ones, which are bound by round trips (open, write, close) rather
+ * than bandwidth. With one lane sorted largest-first, the small files all trailed at the end and the
+ * speed collapsed there.
+ */
+const BIG_LANE = 4
+const SMALL_LANE = 28
+const SMALL_FILE = 1024 * 1024
+const CHUNK = 32 * 1024
+/**
+ * Upload bytes in flight per transfer: well above bandwidth × round trip on a typical link, yet small
+ * enough that a directory listing or a cancel doesn't queue behind megabytes of buffered writes.
+ */
+const MAX_INFLIGHT = 4 * 1024 * 1024
+
+const transferTokens = new Map<string, { cancelled: boolean; sessionId?: string }>()
 
 export function cancelTransfer(transferId: string): void {
   const t = transferTokens.get(transferId)
   if (t) t.cancelled = true
 }
 
-interface PoolFile {
-  rel: string
-  size: number
-  run: (step: (transferred: number) => void) => Promise<void>
+/** Caps the bytes in flight across all the files of one transfer. */
+class Budget {
+  private used = 0
+  private waiting: (() => void)[] = []
+  constructor(private readonly max: number) {}
+  async take(n: number): Promise<void> {
+    while (this.used > 0 && this.used + n > this.max) await new Promise<void>((r) => this.waiting.push(r))
+    this.used += n
+  }
+  give(n: number): void {
+    this.used -= n
+    const w = this.waiting
+    this.waiting = []
+    for (const r of w) r()
+  }
 }
 
 /**
- * Run file transfers PARALLEL_FILES at a time (largest first, so a big file doesn't trail at the end),
- * reporting progress and a per-file log. A failed file is retried once; the rest keep going.
+ * Upload one file with pipelined writes. Replaces ssh2's fastPut, which spins forever writing zero bytes
+ * when the local file shrinks mid-upload (a log or build output being rewritten), never finishes when the
+ * connection drops, and keeps going after a cancel.
  */
+async function putFile(
+  w: SFTPWrapper,
+  localPath: string,
+  remotePath: string,
+  budget: Budget,
+  step: (transferred: number) => void,
+  token: { cancelled: boolean }
+): Promise<void> {
+  const fh = await fsp.open(localPath, 'r')
+  try {
+    const size = (await fh.stat()).size
+    const handle = await call<Buffer>(w, (cb) => w.open(remotePath, 'w', cb))
+    const writes = new Set<Promise<void>>()
+    let failed: Error | undefined
+    let acked = 0
+    let ok = false
+    try {
+      for (let pos = 0; pos < size && !failed; pos += CHUNK) {
+        if (token.cancelled) throw new Error('Cancelled')
+        const len = Math.min(CHUNK, size - pos)
+        await budget.take(len)
+        const buf = Buffer.allocUnsafe(len)
+        let got: number
+        try {
+          got = (await fh.read(buf, 0, len, pos)).bytesRead
+        } catch (e) {
+          budget.give(len)
+          throw e
+        }
+        if (got < len) {
+          budget.give(len)
+          throw new Error('file changed while uploading (it got smaller)')
+        }
+        const at = pos
+        const p: Promise<void> = call(w, (cb) => w.write(handle, buf, 0, len, at, cb))
+          .then(
+            () => step((acked += len)),
+            (e: Error) => void (failed ??= e)
+          )
+          .finally(() => {
+            budget.give(len)
+            writes.delete(p)
+          })
+        writes.add(p)
+      }
+      await Promise.all(writes)
+      if (failed) throw failed
+      ok = true
+    } finally {
+      await Promise.all(writes) // never rejects: failures land in `failed`
+      const closed = call(w, (cb) => w.close(handle, cb))
+      if (ok) await closed
+      else await closed.catch(() => undefined)
+    }
+  } finally {
+    await fh.close()
+  }
+}
+
+/**
+ * Download one file with pipelined reads. Replaces ssh2's fastGet for the same reasons as putFile:
+ * it hangs forever when the connection drops and keeps going after a cancel.
+ */
+async function getFile(
+  w: SFTPWrapper,
+  remotePath: string,
+  localPath: string,
+  budget: Budget,
+  step: (transferred: number) => void,
+  token: { cancelled: boolean }
+): Promise<void> {
+  const handle = await call<Buffer>(w, (cb) => w.open(remotePath, 'r', cb))
+  try {
+    const size = (await call<Stats>(w, (cb) => w.fstat(handle, cb))).size
+    const fh = await fsp.open(localPath, 'w')
+    try {
+      const reads = new Set<Promise<void>>()
+      let failed: Error | undefined
+      let got = 0
+      /** Fill buf from the remote file at `at`. The server may return less than asked; 0 means EOF. */
+      const readFull = async (buf: Buffer, at: number): Promise<void> => {
+        for (let off = 0; off < buf.length; ) {
+          const n = await call<number>(w, (cb) => w.read(handle, buf, off, buf.length - off, at + off, (e, nb) => cb(e, nb)))
+          if (!n) throw new Error('file changed while downloading (it got smaller)')
+          off += n
+        }
+      }
+      try {
+        for (let pos = 0; pos < size && !failed; pos += CHUNK) {
+          if (token.cancelled) throw new Error('Cancelled')
+          const len = Math.min(CHUNK, size - pos)
+          await budget.take(len)
+          const buf = Buffer.allocUnsafe(len)
+          const at = pos
+          const p: Promise<void> = readFull(buf, at)
+            .then(() => fh.write(buf, 0, len, at))
+            .then(
+              () => step((got += len)),
+              (e: Error) => void (failed ??= e)
+            )
+            .finally(() => {
+              budget.give(len)
+              reads.delete(p)
+            })
+          reads.add(p)
+        }
+        await Promise.all(reads)
+        if (failed) throw failed
+      } finally {
+        await Promise.all(reads) // never rejects: failures land in `failed`
+      }
+    } finally {
+      await fh.close()
+    }
+  } finally {
+    // Closing a read handle can't lose data: ignore its errors.
+    await call(w, (cb) => w.close(handle, cb)).catch(() => undefined)
+  }
+}
+
+/** Run `job` over the items in the two lanes described at BIG_LANE. */
+async function lanes<T extends { size: number }>(items: T[], job: (item: T) => Promise<void>, stopped: () => boolean): Promise<void> {
+  const queue = [...items].sort((a, b) => b.size - a.size)
+  const big = (): T | undefined => queue.shift()
+  const small = (): T | undefined => (queue.length && queue[queue.length - 1].size <= SMALL_FILE ? queue.pop() : undefined)
+  const worker = async (take: () => T | undefined): Promise<void> => {
+    for (let it = take(); it && !stopped(); it = take()) await job(it)
+  }
+  await Promise.all([
+    ...Array.from({ length: BIG_LANE }, () => worker(big)),
+    ...Array.from({ length: SMALL_LANE }, () => worker(small))
+  ])
+}
+
+interface PoolFile {
+  rel: string
+  size: number
+  /** Resolves 'skipped' when the file was left alone (it already exists on the other side). */
+  run: (step: (transferred: number) => void) => Promise<void | 'skipped'>
+}
+
+/**
+ * Run file transfers in lanes, reporting progress and a per-file log.
+ * A failed file is retried once; the rest keep going.
+ */
+/** Files that failed in a finished transfer, kept so "Retry failed" can send just those again. */
+const failedFiles = new Map<string, { sessionId: string; files: PoolFile[] }>()
+
+/** Start a new transfer with only the files that failed in transferId. Returns the new id. */
+export function retryFailed(transferId: string): string {
+  const f = failedFiles.get(transferId)
+  if (!f || !f.files.length) throw new Error('Nothing to retry')
+  const s = get(f.sessionId)
+  failedFiles.delete(transferId)
+  const id = randomUUID()
+  const token = { cancelled: false, sessionId: f.sessionId }
+  transferTokens.set(id, token)
+  runPool(s, id, f.files, token)
+    .catch((e) => failTransfer(s, id, e))
+    .finally(() => transferTokens.delete(id))
+  return id
+}
+
+/** Transfers running now (of one session, or all), for the close warnings. */
+export function activeTransfers(sessionId?: string): number {
+  let n = 0
+  for (const t of transferTokens.values()) if (!sessionId || t.sessionId === sessionId) n++
+  return n
+}
+
 async function runPool(s: Session, transferId: string, files: PoolFile[], token: { cancelled: boolean }): Promise<void> {
-  const total = files.reduce((a, f) => a + f.size, 0)
+  // Shrinks as files are skipped, so progress and speed count only what is really sent.
+  let total = files.reduce((a, f) => a + f.size, 0)
   const inflight = new Map<string, number>()
   let doneBytes = 0
   let filesDone = 0
   let failed = 0
+  let skipped = 0
+  const failedList: PoolFile[] = []
   let current = ''
   let log: TransferLogEntry[] = []
   let last = 0
+  let trailing: ReturnType<typeof setTimeout> | undefined
   const emit = (final?: Partial<TransferProgress>): void => {
     const now = Date.now()
-    if (!final && now - last < 150) return
+    if (!final && now - last < 150) {
+      // Throttled, but still send the latest state soon, or the UI shows stale numbers until the next event.
+      trailing ??= setTimeout(() => {
+        trailing = undefined
+        emit()
+      }, 150 - (now - last))
+      return
+    }
+    clearTimeout(trailing)
+    trailing = undefined
     last = now
     let cur = doneBytes
     for (const v of inflight.values()) cur += v
@@ -460,10 +1117,9 @@ async function runPool(s: Session, transferId: string, files: PoolFile[], token:
     } satisfies TransferProgress)
   }
   emit({})
-  const queue = [...files].sort((a, b) => b.size - a.size)
-  const worker = async (): Promise<void> => {
-    for (let f = queue.shift(); f && !token.cancelled; f = queue.shift()) {
-      const file = f
+  await lanes(
+    files,
+    async (file) => {
       const t0 = Date.now()
       current = file.rel
       inflight.set(file.rel, 0)
@@ -472,29 +1128,46 @@ async function runPool(s: Session, transferId: string, files: PoolFile[], token:
         emit()
       }
       let error: string | undefined
+      let wasSkipped = false
       try {
-        await file.run(step)
-      } catch {
-        try {
-          if (!token.cancelled) await file.run(step) // one retry: flaky links drop the odd request
-        } catch (e) {
-          error = (e as Error).message
+        wasSkipped = (await file.run(step)) === 'skipped'
+      } catch (e) {
+        error = (e as Error).message
+        // One retry: flaky links drop the odd request. Pointless once cancelled or disconnected.
+        if (!token.cancelled && !/Connection lost|Cancelled/.test(error)) {
+          inflight.set(file.rel, 0)
+          try {
+            wasSkipped = (await file.run(step)) === 'skipped'
+            error = undefined
+          } catch (e2) {
+            error = (e2 as Error).message
+          }
         }
       }
       inflight.delete(file.rel)
-      if (error) failed++
-      else {
-        doneBytes += file.size
+      if (error) {
+        failed++
+        failedList.push(file)
+      } else {
         filesDone++
+        if (wasSkipped) {
+          skipped++
+          total -= file.size
+        } else doneBytes += file.size
       }
-      log.push({ file: file.rel, size: file.size, ms: Date.now() - t0, error })
+      log.push({ file: file.rel, size: file.size, ms: Date.now() - t0, error, skipped: wasSkipped || undefined })
       emit()
-    }
+    },
+    () => token.cancelled
+  )
+  if (failedList.length) {
+    failedFiles.set(transferId, { sessionId: s.id, files: failedList })
+    // Keep the list a while, not forever.
+    setTimeout(() => failedFiles.delete(transferId), 3600_000)
   }
-  await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, files.length) }, worker))
   if (token.cancelled) emit({ done: true, cancelled: true, error: 'Cancelled' })
   else if (failed) emit({ done: true, error: `${failed} of ${files.length} file(s) failed` })
-  else emit({ done: true, transferred: total })
+  else emit({ done: true, transferred: total, skipped })
 }
 
 /** Create folders level by level (parents first), each level in parallel. */
@@ -511,26 +1184,72 @@ function failTransfer(s: Session, transferId: string, e: unknown): void {
   send(s, 'transfer:progress', { transferId, file: '', transferred: 0, total: 0, done: true, error: (e as Error).message } satisfies TransferProgress)
 }
 
-export async function upload(sessionId: string, localPaths: string[], remoteDir: string, transferId: string): Promise<void> {
+/** Next free "name (n).ext" among taken names. */
+function freeName(name: string, taken: Set<string>): string {
+  const dot = name.lastIndexOf('.')
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
+  for (let n = 1; ; n++) {
+    const candidate = `${stem} (${n})${ext}`
+    if (!taken.has(candidate)) return candidate
+  }
+}
+
+/**
+ * Upload files and folders into remoteDir. When something already exists there, `policy` decides:
+ * overwrite it, skip it, overwrite only when the local file is newer, or upload under a new name
+ * ("name (1).ext", for the top-level items; folders are merged with the other policies).
+ */
+export async function upload(
+  sessionId: string,
+  localPaths: string[],
+  remoteDir: string,
+  transferId: string,
+  policy: ConflictPolicy = 'overwrite',
+  /** Names / *.ext to leave out at any depth (folder sync). */
+  ignore: string[] = []
+): Promise<void> {
   const s = get(sessionId)
-  const token = { cancelled: false }
+  const token = { cancelled: false, sessionId }
   transferTokens.set(transferId, token)
   try {
     const w = await sftp(s)
-    const items = (await Promise.all(localPaths.map(walkLocal))).flat()
-    const files = await Promise.all(items.filter((i) => !i.dir).map(async (i) => ({ ...i, size: (await fsp.stat(i.abs)).size })))
+    let walked = await Promise.all(localPaths.map((p) => walkLocal(p, ignore)))
+    if (policy === 'rename') {
+      const taken = new Set((await call<{ filename: string }[]>(w, (cb) => w.readdir(remoteDir, cb))).map((e) => e.filename))
+      walked = walked.map((items) => {
+        const top = items[0]?.rel
+        if (!top || !taken.has(top)) return (top && taken.add(top), items)
+        const name = freeName(top, taken)
+        taken.add(name)
+        return items.map((i) => ({ ...i, rel: name + i.rel.slice(top.length) }))
+      })
+    }
+    const items = walked.flat()
+    const files = await Promise.all(
+      items.filter((i) => !i.dir).map(async (i) => {
+        const st = await fsp.stat(i.abs)
+        return { ...i, size: st.size, mtime: st.mtimeMs }
+      })
+    )
     // "exists" is fine; a real failure shows up on the files inside.
     await mkdirLevels((rel) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, rel), () => res())), items.filter((i) => i.dir).map((i) => i.rel))
+    const budget = new Budget(MAX_INFLIGHT)
     await runPool(
       s,
       transferId,
       files.map((f) => ({
         rel: f.rel,
         size: f.size,
-        run: (step) =>
-          new Promise<void>((res, rej) =>
-            w.fastPut(f.abs, posix.join(remoteDir, f.rel), { step: (t) => step(t) }, (e) => (e ? rej(new Error(`${f.rel}: ${e.message}`)) : res()))
-          )
+        run: async (step) => {
+          const target = posix.join(remoteDir, f.rel)
+          if (policy === 'skip' || policy === 'newer') {
+            const remote = await call<Stats>(w, (cb) => w.stat(target, cb)).catch(() => undefined)
+            if (remote && (policy === 'skip' || remote.mtime >= Math.floor(f.mtime / 1000))) return 'skipped'
+          }
+          await putFile(w, f.abs, target, budget, step, token).catch((e: Error) => {
+            throw new Error(`${f.rel}: ${e.message}`)
+          })
+        }
       })),
       token
     )
@@ -543,21 +1262,37 @@ export async function upload(sessionId: string, localPaths: string[], remoteDir:
 
 export async function download(sessionId: string, remotePath: string, localPath: string, transferId: string): Promise<void> {
   const s = get(sessionId)
-  const w = await sftp(s)
-  const st = await stat(w, remotePath)
-  const name = posix.basename(remotePath)
-  let last = 0
-  await new Promise<void>((res, rej) =>
-    w.fastGet(remotePath, localPath, {
-      step: (t, _c, total) => {
-        const now = Date.now()
-        if (now - last < 100) return
-        last = now
-        send(s, 'transfer:progress', { transferId, file: name, transferred: t, total } satisfies TransferProgress)
-      }
-    }, (e) => (e ? rej(e) : res()))
-  )
-  send(s, 'transfer:progress', { transferId, file: name, transferred: st.size, total: st.size, done: true } satisfies TransferProgress)
+  const token = { cancelled: false, sessionId }
+  transferTokens.set(transferId, token)
+  try {
+    const w = await sftp(s)
+    const st = await stat(w, remotePath)
+    const name = posix.basename(remotePath)
+    let last = 0
+    await getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), (t) => {
+      const now = Date.now()
+      if (now - last < 100) return
+      last = now
+      send(s, 'transfer:progress', { transferId, file: name, transferred: t, total: st.size } satisfies TransferProgress)
+    }, token)
+    send(s, 'transfer:progress', { transferId, file: name, transferred: st.size, total: st.size, done: true } satisfies TransferProgress)
+  } catch (e) {
+    failTransfer(s, transferId, e)
+  } finally {
+    transferTokens.delete(transferId)
+  }
+}
+
+/** Copy a remote file to a local path (no progress events). */
+export async function fetchFile(sessionId: string, remotePath: string, localPath: string): Promise<void> {
+  const w = await sftp(get(sessionId))
+  await getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false })
+}
+
+/** Copy a local file to a remote path (no progress events). */
+export async function pushFile(sessionId: string, localPath: string, remotePath: string): Promise<void> {
+  const w = await sftp(get(sessionId))
+  await putFile(w, localPath, remotePath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false })
 }
 
 /** A single path segment that is safe to create locally on macOS and Windows. */
@@ -570,7 +1305,7 @@ function safeName(seg: string): boolean {
 /** Download remote files and folders (recursively) into an existing local folder. */
 export async function downloadTo(sessionId: string, remotePaths: string[], localDir: string, transferId: string): Promise<void> {
   const s = get(sessionId)
-  const token = { cancelled: false }
+  const token = { cancelled: false, sessionId }
   transferTokens.set(transferId, token)
   try {
     const w = await sftp(s)
@@ -585,9 +1320,9 @@ export async function downloadTo(sessionId: string, remotePaths: string[], local
         return
       }
       items.push({ abs, rel, dir: true, size: 0 })
-      const list = await new Promise<{ filename: string }[]>((res, rej) =>
-        w.readdir(abs, (e, l) => (e ? rej(new Error(`${abs}: ${e.message}`)) : res(l)))
-      )
+      const list = await call<{ filename: string }[]>(w, (cb) => w.readdir(abs, cb)).catch((e: Error) => {
+        throw new Error(`${abs}: ${e.message}`)
+      })
       // Sibling folders are listed in parallel: on a slow link each readdir is a round trip.
       await Promise.all(list.map((it) => walk(posix.join(abs, it.filename), `${rel}/${it.filename}`, depth + 1)))
     }
@@ -601,6 +1336,7 @@ export async function downloadTo(sessionId: string, remotePaths: string[], local
     }
     for (const it of items) target(it.rel) // validate everything before writing anything
     await mkdirLevels((rel) => fsp.mkdir(target(rel), { recursive: true }).then(() => undefined), items.filter((i) => i.dir).map((i) => i.rel))
+    const budget = new Budget(MAX_INFLIGHT)
     await runPool(
       s,
       transferId,
@@ -610,9 +1346,9 @@ export async function downloadTo(sessionId: string, remotePaths: string[], local
           rel: f.rel,
           size: f.size,
           run: (step) =>
-            new Promise<void>((res, rej) =>
-              w.fastGet(f.abs, target(f.rel), { step: (t) => step(t) }, (e) => (e ? rej(new Error(`${f.rel}: ${e.message}`)) : res()))
-            )
+            getFile(w, f.abs, target(f.rel), budget, step, token).catch((e: Error) => {
+              throw new Error(`${f.rel}: ${e.message}`)
+            })
         })),
       token
     )
@@ -925,9 +1661,8 @@ export async function uploadTree(
   const w = await sftp(s)
   const mk = await exec(sessionId, `mkdir -p -- ${q(remoteDir)}`)
   if (mk.code !== 0) throw new Error(`Cannot create ${remoteDir}: ${mk.stderr.trim()}`)
-  for (const d of tree.dirs) {
-    await new Promise<void>((res) => w.mkdir(posix.join(remoteDir, d), () => res())) // "exists" is fine
-  }
+  // "exists" is fine; a real failure shows up on the files inside.
+  await mkdirLevels((d) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, d), () => res())), tree.dirs)
   const total = tree.files.reduce((a, f) => a + f.size, 0)
   let done = 0
   const inflight = new Map<string, number>()
@@ -940,24 +1675,27 @@ export async function uploadTree(
     for (const v of inflight.values()) cur += v
     onProgress(cur, total, file)
   }
-  const queue = [...tree.files]
-  const worker = async (): Promise<void> => {
-    for (let f = queue.shift(); f; f = queue.shift()) {
-      if (token.cancelled) throw new Error('Cancelled')
-      const file = f
-      await new Promise<void>((res, rej) =>
-        w.fastPut(file.abs, posix.join(remoteDir, file.rel), {
-          step: (t) => {
-            inflight.set(file.rel, t)
-            report(file.rel)
-          }
-        }, (e) => (e ? rej(new Error(`${file.rel}: ${e.message}`)) : res()))
-      )
+  const budget = new Budget(MAX_INFLIGHT)
+  let failure: Error | undefined
+  await lanes(
+    tree.files,
+    async (file) => {
+      try {
+        await putFile(w, file.abs, posix.join(remoteDir, file.rel), budget, (t) => {
+          inflight.set(file.rel, t)
+          report(file.rel)
+        }, token)
+      } catch (e) {
+        failure ??= token.cancelled ? new Error('Cancelled') : new Error(`${file.rel}: ${(e as Error).message}`)
+        return
+      }
       inflight.delete(file.rel)
       done += file.size
       report(file.rel)
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, tree.files.length) }, worker))
+    },
+    () => token.cancelled || !!failure
+  )
+  if (failure) throw failure
+  if (token.cancelled) throw new Error('Cancelled')
   report('', true)
 }

@@ -43,18 +43,26 @@ export function TransferList(props: {
   transfers: Transfer[]
   onToggleLog: (id: string) => void
   onClose: (id: string) => void
+  /** Start a new transfer with only the files that failed. */
+  onRetry?: (id: string) => void
 }): React.JSX.Element | null {
   if (!props.transfers.length) return null
   return (
     <div className="transfers">
       {props.transfers.map((tt) => (
-        <TransferRow key={tt.transferId} tt={tt} onToggleLog={() => props.onToggleLog(tt.transferId)} onClose={() => props.onClose(tt.transferId)} />
+        <TransferRow
+          key={tt.transferId}
+          tt={tt}
+          onToggleLog={() => props.onToggleLog(tt.transferId)}
+          onClose={() => props.onClose(tt.transferId)}
+          onRetry={props.onRetry && (() => props.onRetry!(tt.transferId))}
+        />
       ))}
     </div>
   )
 }
 
-function TransferRow({ tt, onToggleLog, onClose }: { tt: Transfer; onToggleLog: () => void; onClose: () => void }): React.JSX.Element {
+function TransferRow({ tt, onToggleLog, onClose, onRetry }: { tt: Transfer; onToggleLog: () => void; onClose: () => void; onRetry?: () => void }): React.JSX.Element {
   const t = useT()
   const logRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -77,13 +85,15 @@ function TransferRow({ tt, onToggleLog, onClose }: { tt: Transfer; onToggleLog: 
   let status: string
   if (tt.done && tt.cancelled) status = t('Cancelled')
   else if (tt.done && tt.error) status = tt.error
+  else if (tt.done && tt.skipped && tt.skipped === tt.filesTotal) status = t('Nothing to upload: all {n} file(s) already on the server', { n: tt.skipped })
   else if (tt.done)
-    status = t('{n} files, {size} in {time} · {speed}/s', {
-      n: tt.filesTotal ?? 1,
-      size: fmtBytes(tt.total),
-      time: elapsed < 1000 ? `${elapsed}ms` : `${(elapsed / 1000).toFixed(1)}s`,
-      speed: fmtBytes(avg)
-    })
+    status =
+      t('{n} files, {size} in {time} · {speed}/s', {
+        n: (tt.filesTotal ?? 1) - (tt.skipped ?? 0),
+        size: fmtBytes(tt.total),
+        time: elapsed < 1000 ? `${elapsed}ms` : `${(elapsed / 1000).toFixed(1)}s`,
+        speed: fmtBytes(avg)
+      }) + (tt.skipped ? ` · ${t('{n} skipped (already there)', { n: tt.skipped })}` : '')
   else if (!tt.filesTotal && !tt.total) status = t('Preparing…')
   else
     status = [
@@ -111,6 +121,11 @@ function TransferRow({ tt, onToggleLog, onClose }: { tt: Transfer; onToggleLog: 
             {failed ? <span className="bad"> · {failed} ✖</span> : null})
           </button>
         )}
+        {tt.done && failed > 0 && onRetry && (
+          <button className="btn btn-xs btn-primary" onClick={onRetry} title={t('Transfer only the files that failed, again')}>
+            ↻ {t('Retry {n} failed', { n: failed })}
+          </button>
+        )}
         {tt.done ? (
           <button className="icon-btn" title={t('Close')} onClick={onClose}>
             ✕
@@ -130,11 +145,11 @@ function TransferRow({ tt, onToggleLog, onClose }: { tt: Transfer; onToggleLog: 
       {tt.showLog && (
         <div className="transfer-log mono" ref={logRef}>
           {tt.log.map((l, i) => (
-            <div key={i} className={l.error ? 'bad' : ''}>
-              {l.error ? '✖' : '✔'} {l.file}
+            <div key={i} className={l.error ? 'bad' : l.skipped ? 'muted' : ''}>
+              {l.error ? '✖' : l.skipped ? '–' : '✔'} {l.file}
               <span className="muted">
                 {'  '}
-                {fmtBytes(l.size)} · {l.ms < 1000 ? `${l.ms}ms` : `${(l.ms / 1000).toFixed(1)}s`}
+                {l.skipped ? t('skipped, already on the server') : `${fmtBytes(l.size)} · ${l.ms < 1000 ? `${l.ms}ms` : `${(l.ms / 1000).toFixed(1)}s`}`}
               </span>
               {l.error && <span> · {l.error}</span>}
             </div>

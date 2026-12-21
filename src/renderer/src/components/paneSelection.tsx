@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from 'react'
+import { useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react'
 import { useT } from '../i18n'
 
 /**
@@ -68,4 +68,51 @@ export function RowCheck(props: { checked: boolean; onToggle: () => void }): Rea
       <input type="checkbox" checked={props.checked} onChange={props.onToggle} />
     </td>
   )
+}
+
+/**
+ * Keyboard moves in a file list: ↑/↓ (Shift adds to the selection), Home/End, and typing the start of a
+ * name jumps to it. `cursor` is the row the keyboard is on (the last clicked one). Returns whether the key
+ * was used. Rows need a data-path attribute so the cursor row can be scrolled into view.
+ */
+export function useListNav(
+  paths: string[],
+  names: string[],
+  setSelected: Dispatch<SetStateAction<Set<string>>>,
+  cursor: MutableRefObject<string | null>,
+  container: RefObject<HTMLElement | null>
+): (e: React.KeyboardEvent) => boolean {
+  const typed = useRef({ buf: '', at: 0 })
+  return (e) => {
+    if (!paths.length || e.metaKey || e.ctrlKey || e.altKey) return false
+    const at = cursor.current ? paths.indexOf(cursor.current) : -1
+    let next: number
+    if (e.key === 'ArrowDown') next = at < 0 ? 0 : Math.min(paths.length - 1, at + 1)
+    else if (e.key === 'ArrowUp') next = at < 0 ? paths.length - 1 : Math.max(0, at - 1)
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = paths.length - 1
+    else if (e.key.length === 1 && e.key !== ' ') {
+      // Type-ahead: letters typed within a short pause build up the name to find.
+      const now = Date.now()
+      const t = typed.current
+      t.buf = now - t.at > 800 ? e.key.toLowerCase() : t.buf + e.key.toLowerCase()
+      t.at = now
+      // Same letter again: next match after the current row.
+      const repeat = t.buf.length > 1 && [...t.buf].every((c) => c === t.buf[0])
+      const q = repeat ? t.buf[0] : t.buf
+      const starts = (i: number): boolean => names[i].toLowerCase().startsWith(q)
+      const order = [...paths.keys()]
+      const from = repeat ? at + 1 : 0
+      next = [...order.slice(from), ...order.slice(0, from)].find(starts) ?? -1
+      e.preventDefault()
+      if (next < 0) return true
+    } else return false
+    e.preventDefault()
+    const p = paths[next]
+    if (e.shiftKey && e.key.startsWith('Arrow')) setSelected((cur) => new Set(cur).add(p))
+    else setSelected(new Set([p]))
+    cursor.current = p
+    container.current?.querySelector(`[data-path="${CSS.escape(p)}"]`)?.scrollIntoView({ block: 'nearest' })
+    return true
+  }
 }

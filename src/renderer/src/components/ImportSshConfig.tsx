@@ -21,8 +21,8 @@ export function ImportSshConfig(props: { onClose: () => void; onImported: () => 
     try {
       const r = await api.servers.scanSshConfig(path)
       setScan(r)
-      // Pre-tick what can be imported as is: not already saved, no proxy hop.
-      setChecked(new Set(r.hosts.filter((h) => !h.existingId && !h.proxy).map((h) => h.alias)))
+      // Pre-tick what can be imported: not already saved, and no proxy we can't follow.
+      setChecked(new Set(r.hosts.filter((h) => !h.existingId && (!h.proxy || h.jump)).map((h) => h.alias)))
     } catch (e) {
       setScan({ path: path ?? '~/.ssh/config', hosts: [], error: errMsg(e) })
     } finally {
@@ -46,7 +46,8 @@ export function ImportSshConfig(props: { onClose: () => void; onImported: () => 
   const notes = (h: SshConfigHost): { text: string; level: 'warn' | 'info' }[] => {
     const n: { text: string; level: 'warn' | 'info' }[] = []
     if (h.existingName) n.push({ text: t('Already added as "{name}"', { name: h.existingName }), level: 'info' })
-    if (h.proxy) n.push({ text: t('Uses ProxyJump/ProxyCommand ({proxy}), not supported yet', { proxy: h.proxy }), level: 'warn' })
+    if (h.jump) n.push({ text: t('Connects through {jump}', { jump: h.jump }), level: 'info' })
+    else if (h.proxy) n.push({ text: t('Uses ProxyCommand or a multi-hop ProxyJump ({proxy}), not supported', { proxy: h.proxy }), level: 'warn' })
     if (h.keyStatus === 'encrypted') n.push({ text: t('Key has a passphrase: enter it in the server settings after import'), level: 'info' })
     if (h.keyStatus === 'missing') n.push({ text: t('Key file not found: will use a password'), level: 'warn' })
     if (h.keyStatus === 'invalid') n.push({ text: t('Key file could not be read: will use a password'), level: 'warn' })
@@ -55,24 +56,45 @@ export function ImportSshConfig(props: { onClose: () => void; onImported: () => 
   }
 
   const doImport = async (): Promise<void> => {
-    const list = hosts.filter((h) => checked.has(h.alias))
+    let list = hosts.filter((h) => checked.has(h.alias))
     if (!list.length) return
+    // A jump host from this config that isn't saved yet is imported too, and before the hosts using it.
+    for (const h of [...list]) {
+      const j = h.jump && hosts.find((x) => x.alias === h.jump)
+      if (j && !j.existingId && !list.includes(j)) list.push(j)
+    }
+    const usedAsJump = new Set(list.map((h) => h.jump).filter(Boolean))
+    list = [...list.filter((h) => usedAsJump.has(h.alias)), ...list.filter((h) => !usedAsJump.has(h.alias))]
     setBusy(true)
+    const saved = await api.servers.list()
+    const savedIds = new Map<string, string>()
+    const resolveJump = (j: string): string | undefined => {
+      const byAlias = hosts.find((x) => x.alias === j)
+      if (byAlias) return savedIds.get(byAlias.alias) ?? byAlias.existingId
+      const m = /^(?:([^@]+)@)?([^:@]+)(?::(\d+))?$/.exec(j)
+      if (!m) return undefined
+      return saved.find((s) => s.host === m[2] && s.port === (Number(m[3]) || 22) && (!m[1] || s.username === m[1]))?.id
+    }
     let ok = 0
     const needSecret: string[] = []
+    const noJump: string[] = []
     for (const h of list) {
       // A missing or unreadable key falls back to a password, as ssh itself skips it.
       const useKey = !!h.identityFile && (h.keyStatus === 'ok' || h.keyStatus === 'encrypted')
+      const jumpServerId = h.jump ? resolveJump(h.jump) : undefined
+      if (h.jump && !jumpServerId) noJump.push(`${h.alias} → ${h.jump}`)
       try {
-        await api.servers.save({
+        const rec = await api.servers.save({
           name: h.alias,
           host: h.host,
           port: h.port,
           username: h.user,
           authType: useKey ? 'key' : 'password',
           privateKeyPath: useKey ? h.identityFile : undefined,
-          group: group.trim() || undefined
+          group: group.trim() || undefined,
+          jumpServerId
         })
+        savedIds.set(h.alias, rec.id)
         ok++
         if (!useKey || h.keyStatus === 'encrypted') needSecret.push(h.alias)
       } catch (e) {
@@ -82,6 +104,7 @@ export function ImportSshConfig(props: { onClose: () => void; onImported: () => 
     setBusy(false)
     toast(t('Imported {n} server(s)', { n: ok }), 'success')
     if (needSecret.length) toast(t('Set a password or key passphrase for: {names}', { names: needSecret.join(', ') }), 'info')
+    if (noJump.length) toast(t('Jump host not found, add it and set "Connect through" for: {names}', { names: noJump.join(', ') }), 'error')
     props.onImported()
     props.onClose()
   }

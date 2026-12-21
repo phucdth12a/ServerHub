@@ -8,7 +8,7 @@ import { useT } from '../i18n'
 export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: LogSource) => void }): React.JSX.Element {
   const t = useT()
   const { sid } = props
-  const { toast, ask } = useUi()
+  const { toast, ask, menu } = useUi()
   const [procs, setProcs] = useState<Pm2Process[] | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
@@ -212,7 +212,24 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
               const b = (a: string): boolean => busy === `${a}:${p.name}`
               return (
                 <FragmentRow key={p.pm_id}>
-                  <tr className={expanded === p.pm_id || selected.has(p.name) ? 'selected' : ''}>
+                  <tr
+                    className={expanded === p.pm_id || selected.has(p.name) ? 'selected' : ''}
+                    onContextMenu={(e) =>
+                      menu(e, [
+                        { label: t('Reload'), disabled: !!busy, onClick: () => run('reload', p.name, { flags: ['--update-env'] }) },
+                        { label: t('Restart'), disabled: !!busy, onClick: () => run('restart', p.name, { flags: ['--update-env'] }) },
+                        p.status === 'online'
+                          ? { label: t('Stop'), disabled: !!busy, onClick: () => run('stop', p.name, { confirm: t('Stop "{name}"?', { name: p.name }) }) }
+                          : { label: t('Start'), disabled: !!busy, onClick: () => run('start', p.name) },
+                        '-',
+                        { label: t('Logs'), onClick: () => props.onOpenLogs(logsOf(p, 'both')) },
+                        { label: t('Error log only'), onClick: () => props.onOpenLogs(logsOf(p, 'err')) },
+                        { label: expanded === p.pm_id ? t('Hide details') : t('Show details'), onClick: () => setExpanded(expanded === p.pm_id ? null : p.pm_id) },
+                        '-',
+                        { label: t('Copy name'), onClick: () => (navigator.clipboard.writeText(p.name), toast(t('Copied'), 'success')) }
+                      ])
+                    }
+                  >
                     <td className="check-col">
                       <input type="checkbox" checked={selected.has(p.name)} onChange={() => toggle(p.name)} />
                     </td>

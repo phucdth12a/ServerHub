@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { NginxResult, NginxSite, NginxStatus } from '@shared/types'
+import type { CertInfo, NginxResult, NginxSite, NginxStatus } from '@shared/types'
 import { useT } from '../i18n'
 import { api, errMsg, stripAnsi } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
@@ -57,6 +57,16 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
   const [output, setOutput] = useState<{ title: string; res: NginxResult } | null>(null)
   const [editing, setEditing] = useState<{ site: NginxSite; content: string; original: string; result?: NginxResult } | null>(null)
   const [creating, setCreating] = useState(false)
+  const [certs, setCerts] = useState<{ installed: boolean; certs: CertInfo[] } | null>(null)
+  const [https, setHttps] = useState<NginxSite | null>(null)
+
+  const loadCerts = useCallback(async () => {
+    try {
+      setCerts(await api.nginx.certs(sid))
+    } catch {
+      setCerts({ installed: false, certs: [] })
+    }
+  }, [sid])
 
   const load = useCallback(async () => {
     try {
@@ -64,10 +74,28 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
       setSt(s)
       setSites(s.installed ? await api.nginx.sites(sid) : [])
       setError('')
+      if (s.installed) loadCerts()
     } catch (e) {
       setError(errMsg(e))
     }
-  }, [sid])
+  }, [sid, loadCerts])
+
+  /** The certificate covering a domain (exact or wildcard), if certbot manages one. */
+  const certFor = (domain: string): CertInfo | undefined =>
+    certs?.certs.find((c) => c.domains.some((d) => d === domain || (d.startsWith('*.') && domain.endsWith(d.slice(1)) && !domain.slice(0, -d.length + 1).includes('.'))))
+
+  const renew = async (): Promise<void> => {
+    setBusy('renew')
+    try {
+      const r = await api.nginx.renewCerts(sid)
+      setOutput({ title: 'certbot renew', res: r })
+      loadCerts()
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
 
   useEffect(() => {
     if (props.active) load()
@@ -233,7 +261,29 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
                 <b>{s.name}</b>
                 <div className="muted small mono">{s.path.replace(st.confDir + '/', '')}</div>
               </td>
-              <td className="wrap-cell">{s.serverNames.join(' ') || <span className="muted">—</span>}</td>
+              <td className="wrap-cell">
+                {s.serverNames.length ? (
+                  s.serverNames.map((d) => {
+                    const c = certFor(d)
+                    const days = c?.daysLeft
+                    return (
+                      <span key={d} className="domain">
+                        {d}
+                        {c && (
+                          <span
+                            className={`badge ${days === null || days === undefined ? '' : days <= 7 ? 'badge-errored' : days <= 30 ? 'badge-stopped' : 'badge-online'}`}
+                            title={t('Certificate {name}, expires {date}', { name: c.name, date: c.expiry })}
+                          >
+                            🔒 {days ?? '?'}d
+                          </span>
+                        )}
+                      </span>
+                    )
+                  })
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
               <td className="muted small">{s.listen.join(', ')}</td>
               <td className="mono small wrap-cell">{[...s.proxyPass.map((p) => `→ ${p}`), ...s.root.map((r) => `📁 ${r}`)].join('  ') || '—'}</td>
               <td>
@@ -243,6 +293,11 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
                 </label>
               </td>
               <td className="actions">
+                {s.serverNames.some((d) => d !== '_' && d !== 'localhost' && !d.includes('*') && !certFor(d)) && (
+                  <button className="btn btn-xs btn-primary" onClick={() => setHttps(s)} title={t("Get a free Let's Encrypt certificate with certbot")}>
+                    🔒 HTTPS
+                  </button>
+                )}
                 <button className="btn btn-xs" onClick={() => edit(s)}>
                   {t('Edit')}
                 </button>
@@ -255,6 +310,57 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
         </tbody>
       </table>
       {sites.length === 0 && <div className="empty">{t('No site configs found.')}</div>}
+
+      <h4>{t('TLS certificates (Let\'s Encrypt)')}</h4>
+      {!certs ? (
+        <Spinner />
+      ) : !certs.installed ? (
+        <p className="muted small">{t('certbot is not installed. Install it to get free certificates, e.g. sudo apt install certbot python3-certbot-nginx')}</p>
+      ) : !certs.certs.length ? (
+        <p className="muted small">{t('No certificates yet. Use the HTTPS button of a site once its domain points to this server.')}</p>
+      ) : (
+        <>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t('Certificate')}</th>
+                <th>{t('Domains')}</th>
+                <th>{t('Expires')}</th>
+                <th className="num">{t('Days left')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {certs.certs.map((c) => (
+                <tr key={c.name}>
+                  <td className="mono">{c.name}</td>
+                  <td className="wrap-cell small">{c.domains.join(' ')}</td>
+                  <td className="muted small">{c.expiry}</td>
+                  <td className={`num ${c.daysLeft !== null && c.daysLeft <= 7 ? 'bad' : c.daysLeft !== null && c.daysLeft <= 30 ? 'warn' : 'ok'}`}>{c.daysLeft ?? '?'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="toolbar" style={{ padding: '8px 0' }}>
+            <span className="muted small">{t('certbot renews by itself (timer/cron) when less than 30 days are left.')}</span>
+            <div className="spacer" />
+            <button className="btn btn-sm" disabled={!!busy} onClick={renew}>
+              {busy === 'renew' ? <Spinner /> : '⟳'} {t('Renew due certificates now')}
+            </button>
+          </div>
+        </>
+      )}
+      {https && (
+        <HttpsModal
+          sid={sid}
+          site={https}
+          onClose={() => setHttps(null)}
+          onDone={(res) => {
+            setHttps(null)
+            setOutput({ title: `certbot --nginx (${https.name})`, res })
+            load()
+          }}
+        />
+      )}
 
       {output && (
         <div className="output-panel">
@@ -274,7 +380,7 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
           wide
           onClose={async () => {
             if (editing.content !== editing.original) {
-              const ok = await ask({ title: t('Unsaved changes'), message: t('Discard your changes?'), confirmText: t('Discard'), danger: true })
+              const ok = await ask({ local: true, title: t('Unsaved changes'), message: t('Discard your changes?'), confirmText: t('Discard'), danger: true })
               if (!ok) return
             }
             setEditing(null)
@@ -416,7 +522,67 @@ function NewSiteModal(props: { sid: string; onClose: () => void; onCreated: () =
         </label>
       </div>
       {result && !result.ok && <pre className="pre output bad">{result.output}</pre>}
-      <p className="muted small">{t('HTTPS: after the domain points to this server, run in Terminal: sudo certbot --nginx -d example.com')}</p>
+      <p className="muted small">{t('HTTPS: once the domain points to this server, use the 🔒 HTTPS button of the site.')}</p>
+    </Modal>
+  )
+}
+
+const EMAIL_KEY = 'serverhub.certbotEmail'
+
+/** Ask certbot for a certificate for the site's domains and let it switch the site to HTTPS. */
+function HttpsModal(props: { sid: string; site: NginxSite; onClose: () => void; onDone: (r: NginxResult) => void }): React.JSX.Element {
+  const t = useT()
+  const { toast } = useUi()
+  const [domains, setDomains] = useState(props.site.serverNames.filter((d) => d !== '_' && d !== 'localhost' && !d.includes('*')).join(' '))
+  const [email, setEmail] = useState(() => localStorage.getItem(EMAIL_KEY) ?? '')
+  const [busy, setBusy] = useState(false)
+  const go = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      if (email.trim()) localStorage.setItem(EMAIL_KEY, email.trim())
+      const r = await api.nginx.issueCert(props.sid, domains.split(/[\s,]+/).filter(Boolean), email.trim())
+      if (r.ok) toast(t('HTTPS enabled'), 'success')
+      props.onDone(r)
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Modal
+      title={t('Enable HTTPS for {name}', { name: props.site.name })}
+      onClose={() => !busy && props.onClose()}
+      footer={
+        <>
+          <button className="btn" disabled={busy} onClick={props.onClose}>
+            {t('Cancel')}
+          </button>
+          <button className="btn btn-primary" disabled={busy || !domains.trim()} onClick={go}>
+            {busy ? (
+              <>
+                <Spinner /> {t('Requesting certificate…')}
+              </>
+            ) : (
+              t('Get certificate')
+            )}
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid">
+        <label className="span-2">
+          {t('Domains')}
+          <input className="input mono" value={domains} onChange={(e) => setDomains(e.target.value)} />
+        </label>
+        <label className="span-2">
+          {t('Email for expiry notices (optional)')}
+          <input className="input" value={email} placeholder="you@example.com" onChange={(e) => setEmail(e.target.value)} />
+        </label>
+      </div>
+      <p className="muted small">
+        {t("Runs certbot --nginx: Let's Encrypt checks each domain over port 80, so the domains must already point to this server and port 80 must be open. certbot then adds the HTTPS config and a redirect from HTTP.")}
+      </p>
     </Modal>
   )
 }
