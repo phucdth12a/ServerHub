@@ -9,6 +9,7 @@ import { api, errMsg } from '../lib'
 import { useT } from '../i18n'
 import { useUi } from '../ui'
 import { fmtKey } from '../keys'
+import { Icon } from '../icons'
 
 const FONT_KEY = 'serverhub.termFontSize'
 const FONT_EVENT = 'serverhub:termfont'
@@ -98,12 +99,12 @@ export function TerminalPanel(props: { sid: string; serverId: string; visible: b
           >
             {tt.title}
             <button className="tab-close" onClick={(e) => (e.stopPropagation(), close(tt.key))}>
-              ✕
+              <Icon name="x" />
             </button>
           </div>
         ))}
         <button className="icon-btn" title={t("New terminal")} onClick={() => add()}>
-          ＋
+          <Icon name="plus" />
         </button>
         <button className={`btn btn-xs ${split !== null ? 'btn-primary' : ''}`} onClick={toggleSplit} title={t('Two terminals side by side')}>
           ◫ {split !== null ? t('Unsplit') : t('Split')}
@@ -114,7 +115,7 @@ export function TerminalPanel(props: { sid: string; serverId: string; visible: b
         <div className="spacer" />
         <div className="dropdown">
           <button className="btn btn-xs" disabled={!tabs.length} onClick={openSnippets} title={t('Type a saved command into the terminal')}>
-            ☆ {t('Saved commands')} ▾
+            <Icon name="star" /> {t('Saved commands')} <Icon name="chevron-down" size={12} />
           </button>
           {snipOpen && (
             <div className="dropdown-menu" onMouseLeave={() => setSnipOpen(false)}>
@@ -372,13 +373,13 @@ function TermView(props: {
           />
           {notFound && <span className="bad small">{t('Not found')}</span>}
           <button className="icon-btn" title={`${t('Previous')} (⇧↩)`} onClick={() => find('prev')}>
-            ↑
+            <Icon name="arrow-up" />
           </button>
           <button className="icon-btn" title={`${t('Next')} (↩)`} onClick={() => find('next')}>
-            ↓
+            <Icon name="arrow-down" />
           </button>
           <button className="icon-btn" title={t('Close')} onClick={closeFind}>
-            ✕
+            <Icon name="x" />
           </button>
         </div>
       )}

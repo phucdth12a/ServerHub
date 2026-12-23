@@ -3,6 +3,7 @@ import type { TunnelSpec, TunnelStatus } from '@shared/types'
 import { api, errMsg } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 const PRESETS: { name: string; port: number }[] = [
   { name: 'PostgreSQL', port: 5432 },
@@ -75,7 +76,7 @@ export function TunnelsPanel({ sid, serverId, active }: { sid: string; serverId:
           className="btn btn-sm btn-primary"
           onClick={() => setEditing({ id: '', name: '', localPort: 0, remoteHost: '127.0.0.1', remotePort: 0, autoStart: false })}
         >
-          ＋ {t('New tunnel')}
+          <Icon name="plus" /> {t('New tunnel')}
         </button>
       </div>
       {!specs.length ? (
@@ -88,7 +89,7 @@ export function TunnelsPanel({ sid, serverId, active }: { sid: string; serverId:
                 className="chip"
                 onClick={() => setEditing({ id: '', name: p.name, localPort: p.port, remoteHost: '127.0.0.1', remotePort: p.port, autoStart: false })}
               >
-                ＋ {p.name}
+                <Icon name="plus" /> {p.name}
               </button>
             ))}
           </div>

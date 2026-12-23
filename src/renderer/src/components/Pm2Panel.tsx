@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Pm2Process } from '@shared/types'
-import { api, errMsg, fmtBytes, fmtDuration, stripAnsi } from '../lib'
+import { api, errMsg, fmtBytes, fmtDuration, RISKY_COMMAND, stripAnsi } from '../lib'
 import { Spinner, useUi } from '../ui'
 import type { LogSource } from './LogsPanel'
 import { useT } from '../i18n'
+import { HistoryInput, recentKey, useRecent } from './HistoryInput'
+import { Icon } from '../icons'
 
-export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: LogSource) => void }): React.JSX.Element {
+/** Quote an app name for the shell when needed. */
+const shq = (s: string): string => (/^[\w.@:/=+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`)
+
+/** pm2 sub-commands that never end: they belong in the Logs tab or the terminal. */
+const STREAMING = new Set(['logs', 'log', 'monit', 'dash', 'dashboard', 'attach'])
+
+export function Pm2Panel(props: { sid: string; serverId: string; active: boolean; onOpenLogs: (s: LogSource) => void }): React.JSX.Element {
   const t = useT()
   const { sid } = props
   const { toast, ask, menu } = useUi()
@@ -17,6 +25,10 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
   const [output, setOutput] = useState<{ title: string; text: string; ok: boolean } | null>(null)
   const [filter, setFilter] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  // Every pm2 command run here (typed or by a button), newest first, to run again quickly.
+  const recent = useRecent<string>(recentKey('pm2', props.serverId), { max: 40 })
+  const [cmd, setCmd] = useState('')
+  const cmdRef = useRef<HTMLInputElement>(null)
 
   const load = useCallback(async () => {
     try {
@@ -48,6 +60,7 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
       if (!ok) return
     }
     const key = `${action}:${target ?? ''}`
+    recent.add([action, target !== undefined ? shq(target) : '', ...(opts.flags ?? [])].filter(Boolean).join(' '))
     setBusy(key)
     try {
       const r = await api.pm2.action(sid, action, target, opts.flags)
@@ -60,6 +73,36 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
       toast(errMsg(e), 'error')
     } finally {
       setBusy(null)
+    }
+  }
+
+  /** A pm2 command typed in the box (without the leading "pm2"). */
+  const runTyped = async (raw = cmd): Promise<void> => {
+    const args = raw.trim().replace(/^pm2\s+/, '')
+    if (!args || busy) return
+    const sub = args.split(/\s+/)[0]
+    if (STREAMING.has(sub)) {
+      toast(t('"pm2 {cmd}" keeps running and cannot be shown here: use the Logs tab or the Terminal.', { cmd: sub }), 'error')
+      return
+    }
+    if (RISKY_COMMAND.test(`pm2 ${args}`)) {
+      const ok = await ask({ title: t('Risky command'), message: `$ pm2 ${args}`, confirmText: t('Run'), danger: true })
+      if (!ok) return
+    }
+    recent.add(args)
+    setCmd(args)
+    setBusy('typed')
+    try {
+      const r = await api.ssh.run(sid, `pm2 ${args}`)
+      const text = stripAnsi(r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim()
+      setOutput({ title: `pm2 ${args}`, text, ok: r.code === 0 })
+      if (r.code !== 0) toast(t('pm2 {action} failed (exit {code})', { action: sub, code: String(r.code) }), 'error')
+      await load()
+    } catch (e) {
+      toast(errMsg(e), 'error')
+    } finally {
+      setBusy(null)
+      cmdRef.current?.focus()
     }
   }
 
@@ -125,7 +168,7 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
     <div className="panel-pad pm2">
       <div className="toolbar">
         <button className="btn btn-sm" onClick={load}>
-          ⟳ {t("Refresh")}
+          <Icon name="refresh" /> {t("Refresh")}
         </button>
         <label className="check">
           <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> {t('Auto refresh (5s)')}
@@ -142,6 +185,29 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
           {t("Save")}
         </button>
       </div>
+
+      <form
+        className="pm2-cmd"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void runTyped()
+        }}
+      >
+        <HistoryInput
+          className="input input-sm"
+          prefix="pm2"
+          inputRef={cmdRef}
+          value={cmd}
+          onChange={setCmd}
+          items={recent.items.map((text) => ({ text }))}
+          onRemove={(i) => recent.remove(recent.items[i])}
+          onClear={recent.clear}
+          placeholder={t('start ecosystem.config.js --env production · restart api · scale web 4 … (↓ for recent)')}
+        />
+        <button className="btn btn-sm btn-primary" type="submit" disabled={!!busy || !cmd.trim()}>
+          {busy === 'typed' ? <Spinner /> : t('Run')}
+        </button>
+      </form>
 
       {error && <div className="banner banner-error">{error}</div>}
       {!procs && !error && (
@@ -202,7 +268,9 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
               <th className="num">{t("CPU")}</th>
               <th className="num">{t("Memory")}</th>
               <th className="num">{t("Uptime")}</th>
-              <th className="num">↺</th>
+              <th className="num" title={t('Restarts')}>
+                <Icon name="restart" size={13} />
+              </th>
               <th>{t("Mode")}</th>
               <th style={{ textAlign: 'right' }}>{t("Actions")}</th>
             </tr>
@@ -324,7 +392,7 @@ export function Pm2Panel(props: { sid: string; active: boolean; onOpenLogs: (s: 
           <div className="output-head">
             <span className={output.ok ? 'ok' : 'bad'}>$ {output.title}</span>
             <button className="icon-btn" onClick={() => setOutput(null)}>
-              ✕
+              <Icon name="x" />
             </button>
           </div>
           <pre className="pre output">{output.text || t('(no output)')}</pre>

@@ -11,6 +11,7 @@ import { commandVars, useCommandVars } from './CommandVars'
 import { DiffView, EnvEditorModal, FindModal, IMAGE_RE, ImagePreviewModal, isEnvFile, PermissionsModal, UploadConflictModal } from './FileTools'
 import { SyncBar, SyncModal } from './SyncModal'
 import { PathBar, posixCrumbs } from './PathBar'
+import { Icon } from '../icons'
 
 const TEXT_LIMIT = 5 * 1024 * 1024
 const SPLIT_KEY = 'serverhub.localPane'
@@ -575,13 +576,13 @@ export function FileBrowser(props: {
       {showLocal && <div className="pane-title">🖥 {t('Server')}</div>}
       <div className="toolbar">
         <button className={`icon-btn ${showLocal ? 'active' : ''}`} title={showLocal ? t('Hide local pane') : t('Show local pane')} onClick={toggleLocal}>
-          ⇆
+          <Icon name="columns" />
         </button>
         <button className="icon-btn" title={t("Up")} onClick={() => load(parentPath(path))}>
-          ↑
+          <Icon name="arrow-up" />
         </button>
         <button className="btn btn-sm" title={`${t('Reload this folder')} (F5 / ${window.api.platform === 'darwin' ? '⌘R' : 'Ctrl+R'})`} onClick={() => load(path)} disabled={loading}>
-          ⟳ {t('Refresh')}
+          <Icon name="refresh" /> {t('Refresh')}
         </button>
         <PathBar path={path} crumbs={posixCrumbs(path)} onGo={(p) => load(p)} editRef={editPath} hint={`${t('Click to type a path')} (${fmtKey('Mod+L')})`} />
         <button
@@ -593,7 +594,7 @@ export function FileBrowser(props: {
         </button>
         <div className="dropdown">
           <button className="btn btn-sm" onClick={() => setBmOpen((v) => !v)} title={t('Bookmarked folders')}>
-            ★ ▾
+            <Icon name="star-fill" /> <Icon name="chevron-down" size={12} />
           </button>
           {bmOpen && (
             <div className="dropdown-menu" onMouseLeave={() => setBmOpen(false)}>
@@ -611,7 +612,7 @@ export function FileBrowser(props: {
                     {b}
                   </button>
                   <button className="icon-btn" title={t('Remove bookmark')} onClick={() => toggleBookmark(b)}>
-                    ✕
+                    <Icon name="x" />
                   </button>
                 </div>
               ))}
@@ -641,10 +642,10 @@ export function FileBrowser(props: {
       </div>
       <div className="toolbar toolbar-2">
         <button className="btn btn-sm btn-primary" onClick={async () => startUpload(await api.local.pick(false))}>
-          ⇪ {t("Upload files")}
+          <Icon name="upload" /> {t("Upload files")}
         </button>
         <button className="btn btn-sm" onClick={async () => startUpload(await api.local.pick(true))}>
-          ⇪ {t("Upload folder")}
+          <Icon name="upload" /> {t("Upload folder")}
         </button>
         <button className="btn btn-sm" onClick={newFolder}>
           {t("New folder")}
@@ -653,10 +654,10 @@ export function FileBrowser(props: {
           {t("New file")}
         </button>
         <button className="btn btn-sm" onClick={() => setRunOpen(true)}>
-          ▶ {t("Run command")}
+          <Icon name="play" /> {t("Run command")}
         </button>
         <button className="btn btn-sm" onClick={() => setFindOpen(true)} title={t('Find files by name in this folder and below')}>
-          🔍 {t('Find')}
+          <Icon name="search" /> {t('Find')}
         </button>
         <button className="btn btn-sm" onClick={folderSizes} disabled={sizing} title={t('Show the size of each folder here (du)')}>
           {sizing ? <Spinner /> : '⚖'} {t('Sizes')}
@@ -665,7 +666,7 @@ export function FileBrowser(props: {
           {t("Terminal here")}
         </button>
         <button className="btn btn-sm" onClick={() => setSyncOpen(true)} title={t('Upload a local folder to the server every time a file in it is saved')}>
-          ⟲ {t('Sync folder')}
+          <Icon name="sync" /> {t('Sync folder')}
         </button>
       </div>
       {syncs.length > 0 && <SyncBar syncs={syncs} onStop={(id) => api.sync.stop(id)} onGo={(dir) => load(dir)} />}
@@ -684,7 +685,7 @@ export function FileBrowser(props: {
                   if (l) downloadTo(selectedEntries.map((e) => e.path), l.path, new Set(l.entries.map((x) => x.name)))
                 }}
               >
-                ← {t('Download to local')}
+                <Icon name="arrow-left" /> {t('Download to local')}
               </button>
             )}
             <button className="btn btn-xs" onClick={() => download()}>
@@ -702,7 +703,7 @@ export function FileBrowser(props: {
             )}
             {selectedEntries.length === 1 && selectedEntries[0].type === 'dir' && (
               <button className="btn btn-xs" onClick={() => props.onOpenLog(selectedEntries[0].path, true)}>
-                🔍 {t('Search logs in folder')}
+                <Icon name="search" /> {t('Search logs in folder')}
               </button>
             )}
             <button className="btn btn-xs" onClick={() => setPermsFor(selectedEntries)} title={`chmod / chown (${fmtKey('Mod+I')})`}>
@@ -718,7 +719,7 @@ export function FileBrowser(props: {
             )}
             {selectedEntries.length === 1 && selectedEntries[0].type === 'file' && (
               <button className="btn btn-xs" onClick={() => openExternal(selectedEntries[0])} title={t('Open on this computer; saving uploads it back')}>
-                ↗ {t('Open in editor')}
+                <Icon name="external" /> {t('Open in editor')}
               </button>
             )}
             <button className="btn btn-xs btn-danger" onClick={() => deleteSel()} title={fmtKey(window.api.platform === 'darwin' ? 'Mod+Backspace' : 'Delete')}>
@@ -814,7 +815,7 @@ export function FileBrowser(props: {
       )}
       {runOpen && <RunCommandModal sid={sid} serverId={props.serverId} cwd={path} onClose={() => (setRunOpen(false), load(path))} />}
       {permsFor && permsFor.length > 0 && <PermissionsModal sid={sid} entries={permsFor} onClose={() => setPermsFor(null)} onDone={() => load(path)} />}
-      {findOpen && <FindModal sid={sid} dir={path} onClose={() => setFindOpen(false)} onGo={(dir, select) => load(dir, select)} onOpenAt={(p, line) => void openAt(p, line)} />}
+      {findOpen && <FindModal sid={sid} serverId={props.serverId} dir={path} onClose={() => setFindOpen(false)} onGo={(dir, select) => load(dir, select)} onOpenAt={(p, line) => void openAt(p, line)} />}
       {preview && <ImagePreviewModal sid={sid} entry={preview} onClose={() => setPreview(null)} onDownload={() => downloadHere([preview])} />}
       {syncOpen && (
         <SyncModal
@@ -1022,7 +1023,7 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
                   if (ok) saveSnippets(snippets.filter((x) => x.id !== s.id))
                 }}
               >
-                ✕
+                <Icon name="x" />
               </button>
             </span>
           ))}
@@ -1049,10 +1050,10 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
           onKeyDown={(e) => e.key === 'Enter' && run()}
         />
         <button className="btn" onClick={saveCurrent} disabled={!cmd.trim()} title={t("Save this command for this server")}>
-          ☆ {t("Save")}
+          <Icon name="star" /> {t("Save")}
         </button>
         <button className="btn" onClick={saveShared} disabled={!cmd.trim()} title={t('Save this command for all servers')}>
-          ☆ {t('All servers')}
+          <Icon name="star" /> {t('All servers')}
         </button>
         <button className="btn btn-primary" onClick={() => run()} disabled={running}>
           {running ? <Spinner /> : 'Run'}
@@ -1131,7 +1132,7 @@ function AfterUploadBar({ sid, dir, onClose }: { sid: string; dir: string; onClo
       ) : null}
       <div className="spacer" />
       <button className="icon-btn" onClick={onClose}>
-        ✕
+        <Icon name="x" />
       </button>
     </div>
   )

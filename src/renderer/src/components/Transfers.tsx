@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { TransferLogEntry, TransferProgress } from '@shared/types'
 import { api, fmtBytes, fmtDuration } from '../lib'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 export type Transfer = TransferProgress & {
   kind: 'up' | 'down'
@@ -123,12 +124,12 @@ function TransferRow({ tt, onToggleLog, onClose, onRetry }: { tt: Transfer; onTo
         )}
         {tt.done && failed > 0 && onRetry && (
           <button className="btn btn-xs btn-primary" onClick={onRetry} title={t('Transfer only the files that failed, again')}>
-            ↻ {t('Retry {n} failed', { n: failed })}
+            <Icon name="refresh" /> {t('Retry {n} failed', { n: failed })}
           </button>
         )}
         {tt.done ? (
           <button className="icon-btn" title={t('Close')} onClick={onClose}>
-            ✕
+            <Icon name="x" />
           </button>
         ) : (
           <button className="btn btn-xs" onClick={() => api.sftp.cancelTransfer(tt.transferId)}>
@@ -138,7 +139,7 @@ function TransferRow({ tt, onToggleLog, onClose, onRetry }: { tt: Transfer; onTo
       </div>
       {!tt.done && tt.active && tt.active.length > 0 && (
         <div className="transfer-active muted small mono">
-          {tt.kind === 'up' ? '↑' : '↓'} {tt.active.slice(0, 4).join('  ·  ')}
+          {tt.kind === 'up' ? <Icon name="arrow-up" /> : <Icon name="arrow-down" />} {tt.active.slice(0, 4).join('  ·  ')}
           {tt.active.length > 4 ? `  +${tt.active.length - 4}` : ''}
         </div>
       )}

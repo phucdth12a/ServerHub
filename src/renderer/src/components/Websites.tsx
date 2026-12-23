@@ -3,6 +3,7 @@ import type { SiteCheck, SiteStatus } from '@shared/types'
 import { api, errMsg, fmtDate, fmtDuration } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 const newId = (): string => Math.random().toString(36).slice(2, 10)
 
@@ -111,10 +112,10 @@ export function Websites(): React.JSX.Element {
                   )}
                 </div>
                 <button className="btn btn-xs" onClick={() => checkNow(site)} disabled={checking.has(site.id)}>
-                  {checking.has(site.id) ? <Spinner /> : '↻'}
+                  {checking.has(site.id) ? <Spinner /> : <Icon name="refresh" />}
                 </button>
                 <button className="icon-btn" onClick={(e) => rowMenu(e, site)}>
-                  ⋯
+                  <Icon name="more" />
                 </button>
               </div>
             )

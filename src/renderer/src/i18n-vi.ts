@@ -1108,4 +1108,14 @@ export const VI: Record<string, string> = {
   'Oct': 'Th10',
   'Nov': 'Th11',
   'Dec': 'Th12',
+  // ---- recent entries (history drop-downs)
+  'Recent': 'Gần đây',
+  'Remove from history': 'Xoá khỏi lịch sử',
+  '↑↓ to choose, Enter to use': '↑↓ để chọn, Enter để dùng',
+  'Folder': 'Thư mục',
+  'Current folder': 'Thư mục hiện tại',
+  'Restarts': 'Số lần restart',
+  'Back to the open folder': 'Quay về thư mục đang mở',
+  '"pm2 {cmd}" keeps running and cannot be shown here: use the Logs tab or the Terminal.': '"pm2 {cmd}" chạy liên tục nên không hiển thị ở đây được: dùng tab Log hoặc Terminal.',
+  'start ecosystem.config.js --env production · restart api · scale web 4 … (↓ for recent)': 'start ecosystem.config.js --env production · restart api · scale web 4 … (↓ xem lệnh gần đây)',
 }

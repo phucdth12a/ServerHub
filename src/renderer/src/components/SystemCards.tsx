@@ -3,6 +3,7 @@ import type { MetricPoint, NginxResult, UpdatesInfo } from '@shared/types'
 import { api, errMsg, fmtDate } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 // ---------------------------------------------------------------- history charts
 
@@ -211,7 +212,7 @@ export function UpdatesCard({ sid, active }: { sid: string; active: boolean }): 
         <div className="card-label">{t('System updates')}</div>
         <div className="spacer" />
         <button className="btn btn-xs" onClick={check} disabled={!!busy}>
-          {busy === 'check' ? <Spinner /> : '↻'} {t('Check')}
+          {busy === 'check' ? <Spinner /> : <Icon name="refresh" />} {t('Check')}
         </button>
       </div>
       {error ? (

@@ -4,6 +4,7 @@ import { api, errMsg } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
 import { LockSettings } from './AppLock'
+import { Icon } from '../icons'
 
 /** App-wide settings: alerts, shared commands, close warning, external editor, export / import. */
 export function SettingsModal({ onClose, onImported }: { onClose: () => void; onImported: () => void }): React.JSX.Element {
@@ -128,7 +129,7 @@ export function SettingsModal({ onClose, onImported }: { onClose: () => void; on
                               save({ globalSnippets: s.globalSnippets.filter((x) => x.id !== sn.id) })
                           }}
                         >
-                          ✕
+                          <Icon name="x" />
                         </button>
                       </td>
                     </tr>
@@ -146,7 +147,7 @@ export function SettingsModal({ onClose, onImported }: { onClose: () => void; on
                 onKeyDown={(e) => e.key === 'Enter' && addSnippet()}
               />
               <button className="btn btn-sm" disabled={!command.trim()} onClick={addSnippet}>
-                ＋ {t('Add')}
+                <Icon name="plus" /> {t('Add')}
               </button>
             </div>
           </section>
@@ -175,10 +176,10 @@ export function SettingsModal({ onClose, onImported }: { onClose: () => void; on
             <p className="muted small">{t('Export without passwords, passphrases or pasted keys, to move to another computer or share with a colleague.')}</p>
             <div className="input-row">
               <button className="btn btn-sm" onClick={doExport}>
-                ⇪ {t('Export…')}
+                <Icon name="upload" /> {t('Export…')}
               </button>
               <button className="btn btn-sm" onClick={doImport}>
-                ⇩ {t('Import…')}
+                <Icon name="download" /> {t('Import…')}
               </button>
             </div>
           </section>

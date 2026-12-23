@@ -16,6 +16,8 @@ import { api, errMsg, serverColor } from './lib'
 import { Spinner, useUi } from './ui'
 import { fmtKey, isTyping, matches } from './keys'
 import { useLang, useT, type T } from './i18n'
+import { clearRecentOf } from './components/HistoryInput'
+import { Icon } from './icons'
 
 export interface OpenSession {
   sessionId: string
@@ -246,6 +248,7 @@ export function App(): React.JSX.Element {
     await api.servers.remove(s.id)
     localStorage.removeItem(remotePathKey(s.id))
     localStorage.removeItem(localPathKey(s.id))
+    clearRecentOf(s.id)
     reload()
   }
 
@@ -456,10 +459,10 @@ export function App(): React.JSX.Element {
         <div className={`sidebar-head ${isMac ? 'mac-drag' : ''}`}>
           <span className="brand">{t("ServerHub")}</span>
           <button className="icon-btn" title={t('Import from SSH config')} onClick={() => setImporting(true)}>
-            ⇩
+            <Icon name="download" />
           </button>
           <button className="icon-btn" title={t("Add server")} onClick={() => setEditing('new')}>
-            ＋
+            <Icon name="plus" />
           </button>
           <AlertsBell
             servers={servers}
@@ -472,12 +475,12 @@ export function App(): React.JSX.Element {
             }}
           />
           <button className="icon-btn" title={t('Settings')} onClick={() => setSettingsOpen(true)}>
-            ⚙
+            <Icon name="settings" />
           </button>
         </div>
         <div className="side-nav">
           <button className={view === 'dashboard' ? 'active' : ''} onClick={() => setView('dashboard')}>
-            ▦ {t('Dashboard')}
+            <Icon name="grid" /> {t('Dashboard')}
             {sitesDown > 0 && (
               <span className="issue-badge" title={t('{n} website(s) down', { n: sitesDown })}>
                 {sitesDown}
@@ -485,7 +488,7 @@ export function App(): React.JSX.Element {
             )}
           </button>
           <button className={view === 'multirun' ? 'active' : ''} onClick={() => setView('multirun')}>
-            ⌘ {t('Multi-run')}
+            <Icon name="terminal" /> {t('Multi-run')}
           </button>
           <button className="side-k" onClick={() => setPalette(true)} title={t('Command palette')}>
             {isMac ? '⌘K' : 'Ctrl+K'}
@@ -512,7 +515,7 @@ export function App(): React.JSX.Element {
             <div key={group || '\0'} className="server-group">
               {(groups.length > 1 || group) && (
                 <button className={`group-title ${open ? 'open' : ''}`} onClick={() => toggleGroup(group)} aria-expanded={open}>
-                  <span className="chev">▸</span>
+                  <Icon name="chevron-right" size={13} className="chev" />
                   <span className="group-name">{group || t('No group')}</span>
                   {!open && live > 0 && <span className="dot dot-on" title={t('{n} connected', { n: live })} />}
                   {!open && list.some((s) => health[s.id]?.length) && <span className="issue-badge" title={list.flatMap((s) => (health[s.id] ?? []).map((x) => `${s.name}: ${x}`)).join('\n')}>!</span>}
@@ -540,7 +543,7 @@ export function App(): React.JSX.Element {
                       <div className="server-name">
                         {s.name}
                         {s.production && <span className="prod-badge small-badge">PROD</span>}
-                        {s.notes && <span className="note-mark"> ✎</span>}
+                        {s.notes && <Icon name="pencil" size={11} className="note-mark" />}
                         {!!health[s.id]?.length && (
                           <span className="issue-badge" title={health[s.id].join('\n')}>
                             !
@@ -564,10 +567,10 @@ export function App(): React.JSX.Element {
                         )
                       )}
                       <button className="icon-btn" title={t("Edit")} onClick={(e) => (e.stopPropagation(), setEditing(s))}>
-                        ✎
+                        <Icon name="pencil" />
                       </button>
                       <button className="icon-btn" title={t("Delete")} onClick={(e) => (e.stopPropagation(), removeServer(s))}>
-                        🗑
+                        <Icon name="trash" />
                       </button>
                     </div>
                   </div>
@@ -612,7 +615,7 @@ export function App(): React.JSX.Element {
               {latest(s).name}
               {latest(s).production && <span className="prod-badge small-badge">PROD</span>}
               <button className="tab-close" onClick={(e) => (e.stopPropagation(), closeSession(s.sessionId))}>
-                ✕
+                <Icon name="x" size={13} />
               </button>
             </div>
           ))}

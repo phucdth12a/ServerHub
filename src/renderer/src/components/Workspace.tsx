@@ -15,6 +15,7 @@ import { Pm2Panel } from './Pm2Panel'
 import { ServicesPanel } from './ServicesPanel'
 import { TerminalPanel } from './TerminalPanel'
 import { TunnelsPanel } from './TunnelsPanel'
+import { Icon } from '../icons'
 
 export type Tab = 'overview' | 'files' | 'pm2' | 'deploy' | 'backups' | 'nginx' | 'services' | 'tunnels' | 'logs' | 'terminal' | 'history'
 
@@ -142,7 +143,7 @@ export function Workspace({
               ])
             }
           >
-            ⋯{more.length > 0 && <span className="ws-more-n">{more.length}</span>}
+            <Icon name="more" size={16} />{more.length > 0 && <span className="ws-more-n">{more.length}</span>}
           </button>
         </div>
         <span className="ws-host muted">
@@ -194,6 +195,7 @@ export function Workspace({
           <section hidden={tab !== 'pm2'}>
             <Pm2Panel
               sid={sid}
+              serverId={session.server.id}
               active={tab === 'pm2' && visible}
               onOpenLogs={(src) => {
                 setLogSource(src)
@@ -241,7 +243,7 @@ export function Workspace({
         )}
         {mounted.has('logs') && (
           <section hidden={tab !== 'logs'}>
-            <LogsPanel sid={sid} source={logSource} onSourceChange={setLogSource} />
+            <LogsPanel sid={sid} serverId={session.server.id} source={logSource} onSourceChange={setLogSource} />
           </section>
         )}
         {mounted.has('terminal') && (

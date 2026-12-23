@@ -4,6 +4,8 @@ import { api, errMsg, fmtBytes, fmtDate, parentPath } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
 import { diffLines, withContext } from '../diff'
+import { HistoryInput, recentKey, useRecent } from './HistoryInput'
+import { Icon } from '../icons'
 
 // ---------------------------------------------------------------- permissions
 
@@ -141,9 +143,18 @@ export function PermissionsModal(props: { sid: string; entries: RemoteEntry[]; o
 
 // ---------------------------------------------------------------- find
 
+/** A search inside files, kept with its options so picking it from history restores them. */
+interface TextSearch {
+  q: string
+  include: string
+  regex: boolean
+  matchCase: boolean
+}
+
 /** Search under the current folder: file names (find -iname) or the text inside files (grep -r). */
 export function FindModal(props: {
   sid: string
+  serverId: string
   dir: string
   onClose: () => void
   onGo: (dir: string, select?: string) => void
@@ -156,6 +167,12 @@ export function FindModal(props: {
   const [include, setInclude] = useState('')
   const [regex, setRegex] = useState(false)
   const [matchCase, setMatchCase] = useState(false)
+  // The folder searched: the open one, or any other typed / picked from recent ones.
+  const [dir, setDir] = useState(props.dir)
+  const [searchedDir, setSearchedDir] = useState(props.dir)
+  const recentNames = useRecent<string>(recentKey('findName', props.serverId))
+  const recentTexts = useRecent<TextSearch>(recentKey('findText', props.serverId))
+  const recentDirs = useRecent<string>(recentKey('findDir', props.serverId))
   const [res, setRes] = useState<{ results: FindResult[]; truncated: boolean } | null>(null)
   const [hits, setHits] = useState<{ results: GrepHit[]; truncated: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -169,11 +186,19 @@ export function FindModal(props: {
 
   const search = async (): Promise<void> => {
     if (!q.trim()) return
+    const where = dir.trim().replace(/(.)\/+$/, '$1') || props.dir
     setBusy(true)
     setErr('')
     try {
-      if (mode === 'name') setRes(await api.sftp.find(props.sid, props.dir, q))
-      else setHits(await api.sftp.grep(props.sid, props.dir, q, { regex, caseSensitive: matchCase, include }))
+      if (mode === 'name') {
+        recentNames.add(q.trim())
+        setRes(await api.sftp.find(props.sid, where, q))
+      } else {
+        recentTexts.add({ q, include: include.trim(), regex, matchCase })
+        setHits(await api.sftp.grep(props.sid, where, q, { regex, caseSensitive: matchCase, include }))
+      }
+      setSearchedDir(where)
+      recentDirs.add(where)
     } catch (e) {
       setErr(errMsg(e))
     } finally {
@@ -181,7 +206,10 @@ export function FindModal(props: {
     }
   }
 
-  const rel = (p: string): string => (p.startsWith(props.dir) ? p.slice(props.dir.length).replace(/^\//, '') || p : p)
+  const rel = (p: string): string => (p.startsWith(searchedDir) ? p.slice(searchedDir.length).replace(/^\//, '') || p : p)
+  const enter = (e: React.KeyboardEvent): void => {
+    if (e.key === 'Enter') void search()
+  }
   // Hits grouped by file, in the order grep found them.
   const groups: [string, GrepHit[]][] = []
   for (const h of hits?.results ?? []) {
@@ -195,7 +223,7 @@ export function FindModal(props: {
     else props.onGo(parentPath(h.path), h.path)
   }
   return (
-    <Modal title={t('Find in {path}', { path: props.dir })} onClose={props.onClose} wide>
+    <Modal title={t('Find in {path}', { path: dir || props.dir })} onClose={props.onClose} wide>
       <div className="seg find-mode">
         <button className={mode === 'name' ? 'active' : ''} onClick={() => switchMode('name')}>
           {t('File names')}
@@ -204,15 +232,60 @@ export function FindModal(props: {
           {t('Inside files')}
         </button>
       </div>
-      <div className="input-row">
-        <input
-          className="input"
-          autoFocus
-          value={q}
-          placeholder={mode === 'name' ? t('Part of the name, or a pattern like *.log') : regex ? t('Regular expression, e.g. DB_(HOST|PORT)') : t('Text to look for, e.g. DB_HOST')}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && search()}
+      <div className="find-dir">
+        <span className="muted small">{t('Folder')}</span>
+        <HistoryInput
+          className="input input-sm"
+          value={dir}
+          onChange={setDir}
+          items={recentDirs.items.map((text) => ({ text }))}
+          onRemove={(i) => recentDirs.remove(recentDirs.items[i])}
+          onClear={recentDirs.clear}
+          onKeyDown={enter}
+          placeholder={props.dir}
         />
+        {dir !== props.dir && (
+          <button className="btn btn-xs" onClick={() => setDir(props.dir)} title={t('Back to the open folder')}>
+            {t('Current folder')}
+          </button>
+        )}
+      </div>
+      <div className="input-row">
+        {mode === 'name' ? (
+          <HistoryInput
+            className="input"
+            autoFocus
+            value={q}
+            onChange={setQ}
+            items={recentNames.items.map((text) => ({ text }))}
+            onRemove={(i) => recentNames.remove(recentNames.items[i])}
+            onClear={recentNames.clear}
+            onKeyDown={enter}
+            placeholder={t('Part of the name, or a pattern like *.log')}
+          />
+        ) : (
+          <HistoryInput
+            className="input"
+            autoFocus
+            value={q}
+            onChange={setQ}
+            items={recentTexts.items.map((x) => ({
+              text: x.q,
+              hint: [x.include, x.regex && 'regex', x.matchCase && 'Aa'].filter(Boolean).join(' · ') || undefined
+            }))}
+            onPick={(i) => {
+              const x = recentTexts.items[i]
+              setQ(x.q)
+              setInclude(x.include)
+              setRegex(x.regex)
+              setMatchCase(x.matchCase)
+            }}
+            onRemove={(i) => recentTexts.remove(recentTexts.items[i])}
+            onClear={recentTexts.clear}
+            onKeyDown={enter}
+            placeholder={regex ? t('Regular expression, e.g. DB_(HOST|PORT)') : t('Text to look for, e.g. DB_HOST')}
+          />
+        )}
         <button className="btn btn-primary" disabled={busy || !q.trim()} onClick={search}>
           {busy ? <Spinner /> : t('Find')}
         </button>
@@ -419,7 +492,7 @@ export function EnvEditorModal(props: {
             setShown((s) => new Set(s).add(id))
           }}
         >
-          ＋ {t('Add variable')}
+          <Icon name="plus" /> {t('Add variable')}
         </button>
       </div>
       {dupes.size > 0 && <div className="banner banner-warn">{t('Defined more than once (the last one usually wins): {keys}', { keys: [...dupes].join(', ') })}</div>}
@@ -476,10 +549,10 @@ export function EnvEditorModal(props: {
                       title={t('Copy value')}
                       onClick={() => navigator.clipboard.writeText(r.value.replace(/^(['"])(.*)\1$/, '$2'))}
                     >
-                      ⧉
+                      <Icon name="copy" />
                     </button>
                     <button className="icon-btn" title={t('Delete')} onClick={() => setRows((rs) => rs.filter((x) => x.id !== r.id))}>
-                      ✕
+                      <Icon name="x" />
                     </button>
                   </td>
                 </tr>
@@ -558,7 +631,7 @@ export function DiffView({ before, after }: { before: string; after: string }): 
         {withContext(lines).map((l, i) =>
           l === null ? (
             <div key={i} className="diff-gap">
-              ⋯
+              <Icon name="more" />
             </div>
           ) : (
             <div key={i} className={`diff-line ${l.kind === '+' ? 'add' : l.kind === '-' ? 'del' : ''}`}>
@@ -626,7 +699,7 @@ export function ImagePreviewModal(props: { sid: string; entry: RemoteEntry; onCl
             </div>
           )}
           <button className="btn" onClick={props.onDownload}>
-            ⇩ {t('Download')}
+            <Icon name="download" /> {t('Download')}
           </button>
           <button className="btn btn-primary" onClick={props.onClose}>
             {t('Close')}

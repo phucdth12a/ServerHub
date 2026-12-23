@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useT } from './i18n'
+import { Icon } from './icons'
 
 // ------------------------------------------------------------------ Modal
 
@@ -56,7 +57,7 @@ export function Modal(props: {
         <div className="modal-head">
           <h3>{props.title}</h3>
           <button className="icon-btn" onClick={props.onClose} title={t("Close")}>
-            ✕
+            <Icon name="x" />
           </button>
         </div>
         <div className="modal-body">{props.children}</div>

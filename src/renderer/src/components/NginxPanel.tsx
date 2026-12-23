@@ -4,6 +4,7 @@ import { useT } from '../i18n'
 import { api, errMsg, stripAnsi } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
 import type { LogSource } from './LogsPanel'
+import { Icon } from '../icons'
 
 type SiteKind = 'proxy' | 'static' | 'spa'
 
@@ -211,7 +212,7 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
           {busy === 'test' ? <Spinner /> : '✓'} {t('Test config')}
         </button>
         <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={() => control('reload')}>
-          {busy === 'reload' ? <Spinner /> : '⟳'} {t('Reload')}
+          {busy === 'reload' ? <Spinner /> : <Icon name="refresh" />} {t('Reload')}
         </button>
         <button className="btn btn-sm" disabled={!!busy} onClick={() => control('restart')}>
           {t('Restart')}
@@ -232,7 +233,7 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
           {t('Access log')}
         </button>
         <button className="btn btn-sm btn-primary" onClick={() => setCreating(true)}>
-          ＋ {t('New site')}
+          <Icon name="plus" /> {t('New site')}
         </button>
       </div>
 
@@ -344,7 +345,7 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
             <span className="muted small">{t('certbot renews by itself (timer/cron) when less than 30 days are left.')}</span>
             <div className="spacer" />
             <button className="btn btn-sm" disabled={!!busy} onClick={renew}>
-              {busy === 'renew' ? <Spinner /> : '⟳'} {t('Renew due certificates now')}
+              {busy === 'renew' ? <Spinner /> : <Icon name="refresh" />} {t('Renew due certificates now')}
             </button>
           </div>
         </>
@@ -367,7 +368,7 @@ export function NginxPanel(props: { sid: string; active: boolean; onOpenLogs: (s
           <div className="output-head">
             <span className={output.res.ok ? 'ok' : 'bad'}>$ {output.title}</span>
             <button className="icon-btn" onClick={() => setOutput(null)}>
-              ✕
+              <Icon name="x" />
             </button>
           </div>
           <pre className="pre output">{stripAnsi(output.res.output) || '(no output)'}</pre>

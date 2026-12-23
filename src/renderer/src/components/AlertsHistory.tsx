@@ -3,6 +3,7 @@ import type { AlertEntry, ServerProfile } from '@shared/types'
 import { api, fmtDate } from '../lib'
 import { Modal, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 const SEEN_KEY = 'serverhub.alertsSeen'
 
@@ -29,7 +30,7 @@ export function AlertsBell(props: { servers: ServerProfile[]; onOpenServer: (s: 
   return (
     <>
       <button className={`icon-btn bell ${unseen ? 'has-new' : ''}`} title={t('Alert history')} onClick={show}>
-        🔔{unseen > 0 && <span className="bell-n">{unseen > 99 ? '99+' : unseen}</span>}
+        <Icon name="bell" size={16} />{unseen > 0 && <span className="bell-n">{unseen > 99 ? '99+' : unseen}</span>}
       </button>
       {open && (
         <AlertsModal

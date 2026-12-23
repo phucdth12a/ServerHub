@@ -4,6 +4,7 @@ import { api, errMsg, fmtBytes, fmtDate, stripAnsi } from '../lib'
 import { DEFAULT_PLAN, describe, expand, nextRuns, parseCrontab, planOf, planSchedule, serializeCrontab, type CronRow, type Plan, type Repeat } from '../cron'
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 type Mode = 'systemd' | 'docker' | 'cron' | 'ports' | 'processes' | 'firewall'
 const MODE_KEY = 'serverhub.servicesMode'
@@ -60,7 +61,7 @@ function Output({ res, onClose }: { res: (NginxResult & { title: string }) | nul
         <b className={res.ok ? 'ok' : 'bad'}>{res.ok ? '✔' : '✖'}</b> <span className="mono small">{res.title}</span>
         <div className="spacer" />
         <button className="icon-btn" onClick={onClose} title={t('Close')}>
-          ✕
+          <Icon name="x" />
         </button>
       </div>
       <pre className="pre output">{stripAnsi(res.output).trim() || t('(no output)')}</pre>
@@ -975,7 +976,7 @@ function Ports({ sid, serverId }: { sid: string; serverId: string }): React.JSX.
                       <span key={x.pid} className="proc-chip">
                         {x.name} <span className="muted">{x.pid}</span>
                         <button className="icon-btn" title={t('Stop process')} disabled={busy === `k${x.pid}`} onClick={() => kill(x, p.port)}>
-                          ✕
+                          <Icon name="x" size={12} />
                         </button>
                       </span>
                     ))
@@ -989,7 +990,7 @@ function Ports({ sid, serverId }: { sid: string; serverId: string }): React.JSX.
                       <Spinner />
                     ) : (
                       <button className="btn btn-xs" onClick={() => tunnel(p)} title={t('Reach this port from this computer through SSH')}>
-                        ⇄ {t('Open on this computer')}
+                        <Icon name="swap" /> {t('Open on this computer')}
                       </button>
                     ))}
                 </td>
@@ -1239,7 +1240,7 @@ function Firewall({ sid }: { sid: string }): React.JSX.Element {
         <span className="muted small">ufw{st.sshPort ? ` · SSH ${st.sshPort}` : ''}</span>
         <div className="spacer" />
         <button className="btn btn-sm" onClick={load} disabled={busy}>
-          ↻ {t('Refresh')}
+          <Icon name="refresh" /> {t('Refresh')}
         </button>
         <button className={`btn btn-sm ${st.active ? 'btn-danger' : 'btn-primary'}`} onClick={toggle} disabled={busy}>
           {busy && <Spinner />} {st.active ? t('Turn off') : t('Turn on')}

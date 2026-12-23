@@ -131,13 +131,30 @@ h4 {
   font-size: 11.5px;
 }
 .icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 28px;
+  height: 28px;
   background: none;
   border: none;
   color: var(--muted);
   cursor: pointer;
-  padding: 4px 6px;
-  border-radius: 5px;
+  padding: 0 6px;
+  border-radius: 6px;
   font-size: 13px;
+  flex-shrink: 0;
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+/* SVG icons (icons.tsx): sit on the text baseline when inline, centred in flex buttons. */
+.ico {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -0.18em;
 }
 .icon-btn:hover {
   background: var(--bg-4);
@@ -388,8 +405,6 @@ textarea.input {
   background: var(--bg-2);
 }
 .group-title .chev {
-  display: inline-block;
-  font-size: 9px;
   transition: transform 0.15s;
 }
 .group-title.open .chev {
@@ -490,6 +505,9 @@ textarea.input {
   color: var(--text);
 }
 .tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: none;
   border: none;
   color: var(--muted);
@@ -1568,7 +1586,7 @@ mark {
 }
 .note-mark {
   color: var(--muted);
-  font-weight: 400;
+  margin-left: 4px;
 }
 .notes-box {
   background: var(--bg-2);
@@ -1965,8 +1983,9 @@ mark {
   background: var(--bg-3);
 }
 .proc-chip .icon-btn {
-  font-size: 10px;
-  padding: 0 4px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 3px;
 }
 .proc-cmd {
   max-width: 520px;
@@ -2872,4 +2891,119 @@ kbd {
 }
 .cron-table tr.is-off td:last-child {
   opacity: 1;
+}
+
+/* ---------- text box with recent entries (HistoryInput) */
+.hist-input {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.hist-input:focus-within {
+  border-color: var(--accent);
+}
+.hist-field {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+}
+.hist-prefix {
+  color: var(--muted);
+}
+.hist-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 0 2px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.hist-toggle:hover {
+  color: var(--text);
+}
+.hist-menu {
+  position: fixed;
+  z-index: 1100;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  padding: 4px;
+  font-size: 12px;
+}
+.hist-list {
+  max-height: 260px;
+  overflow-y: auto;
+}
+.hist-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.hist-item.active {
+  background: var(--bg-4);
+}
+.hist-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hist-hint {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.hist-x {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 2px;
+  color: var(--muted);
+  cursor: pointer;
+  visibility: hidden;
+}
+.hist-item.active .hist-x {
+  visibility: visible;
+}
+.hist-x:hover {
+  color: var(--bad);
+}
+.hist-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px 2px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+}
+.pm2-cmd {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 0 0 10px;
+}
+.pm2-cmd .hist-input {
+  flex: 1;
+}
+.find-dir {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.find-dir .hist-input {
+  flex: 1;
 }

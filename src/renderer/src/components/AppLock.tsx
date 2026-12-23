@@ -3,6 +3,7 @@ import type { LockConfig } from '@shared/types'
 import { api, errMsg } from '../lib'
 import { Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 /** Whether the app is locked now (and its settings), kept up to date. */
 export function useLock(): [LockConfig | null, () => void] {
@@ -181,7 +182,7 @@ export function LockSettings(): React.JSX.Element {
           </div>
           <div className="row-flex wrap">
             <button className="btn btn-sm" onClick={() => api.lock.now()}>
-              🔒 {t('Lock now')}
+              <Icon name="lock" /> {t('Lock now')}
             </button>
             <button className="btn btn-sm" onClick={() => setMode(mode === 'change' ? '' : 'change')}>
               {t('Change password')}

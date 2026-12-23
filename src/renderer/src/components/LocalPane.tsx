@@ -6,6 +6,7 @@ import { useT } from '../i18n'
 import { PathBar } from './PathBar'
 import { HeaderCheck, RowCheck, useListNav, usePaneSelection } from './paneSelection'
 import { fmtKey, isTyping, matches } from '../keys'
+import { Icon } from '../icons'
 
 export const LOCAL_DRAG = 'application/x-serverhub-local'
 export const REMOTE_DRAG = 'application/x-serverhub-remote'
@@ -204,13 +205,13 @@ export function LocalPane(props: {
       </div>
       <div className="toolbar">
         <button className="icon-btn" title={t('Up')} disabled={!listing?.parent} onClick={() => listing?.parent && load(listing.parent)}>
-          ↑
+          <Icon name="arrow-up" />
         </button>
         <button className="btn btn-sm" title={`${t('Reload this folder')} (F5 / ${window.api.platform === 'darwin' ? '⌘R' : 'Ctrl+R'})`} onClick={() => load(listing?.path, true)} disabled={loading}>
-          ⟳ {t('Refresh')}
+          <Icon name="refresh" /> {t('Refresh')}
         </button>
         <button className="icon-btn" title={t('Home folder')} onClick={() => load(undefined)}>
-          ⌂
+          <Icon name="home" />
         </button>
         <PathBar path={listing?.path ?? ''} crumbs={crumbs} onGo={(p) => load(p)} />
       </div>

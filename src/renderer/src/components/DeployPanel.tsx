@@ -3,6 +3,7 @@ import type { DeployEvent, DeployHistoryEntry, DeployProfile, DeployStep, Pm2Pro
 import { useT, type T } from '../i18n'
 import { api, errMsg, fmtBytes, fmtDate, stripAnsi } from '../lib'
 import { Modal, Spinner, useUi } from '../ui'
+import { Icon } from '../icons'
 
 const STEPS: { id: DeployStep; label: string }[] = [
   { id: 'build', label: 'Local build' },
@@ -239,7 +240,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
         <div className="deploy-list-head">
           <b>{t('Deploy profiles')}</b>
           <button className="btn btn-xs btn-primary" onClick={() => setEditing(EMPTY)}>
-            ＋ {t('New')}
+            <Icon name="plus" /> {t('New')}
           </button>
         </div>
         {profiles.length === 0 && <div className="muted small pad">{t('No deploy profiles for this server yet.')}</div>}
@@ -282,7 +283,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
               </button>
               {running && run?.profileId === current.id ? (
                 <button className="btn btn-danger" onClick={() => api.deploy.cancel(run.runId)}>
-                  ■ {t('Cancel')}
+                  <Icon name="stop" /> {t('Cancel')}
                 </button>
               ) : (
                 <button className="btn btn-primary" disabled={running || preparing} onClick={() => start(current)}>
@@ -348,7 +349,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
                     <div className="releases-head">
                       <b>{t('Releases')}</b>
                       <button className="icon-btn" title={t('Refresh')} onClick={loadReleases}>
-                        ⟳
+                        <Icon name="refresh" />
                       </button>
                     </div>
                     {!releases?.releases.length && <div className="muted small">{t('No releases yet.')}</div>}
@@ -373,7 +374,7 @@ export function DeployPanel({ sid, serverId }: { sid: string; serverId: string }
                   <div className="releases-head">
                     <b>{t('History')}</b>
                     <button className="icon-btn" title={t('Refresh')} onClick={loadHistory}>
-                      ⟳
+                      <Icon name="refresh" />
                     </button>
                   </div>
                   {!history.length && <div className="muted small">{t('No deploys yet.')}</div>}

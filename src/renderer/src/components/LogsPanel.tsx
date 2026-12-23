@@ -3,6 +3,8 @@ import type { LogSearchResult, Pm2Process } from '@shared/types'
 import { api, ERROR_RE, errMsg, escapeRegExp, fmtBytes, stripAnsi, WARN_RE } from '../lib'
 import { Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { HistoryInput, recentKey, useRecent } from './HistoryInput'
+import { Icon } from '../icons'
 
 export interface LogSource {
   label: string
@@ -69,13 +71,26 @@ function lineClass(text: string): string {
   return ''
 }
 
-export function LogsPanel(props: { sid: string; source: LogSource | null; onSourceChange: (s: LogSource) => void }): React.JSX.Element {
+export function LogsPanel(props: { sid: string; serverId: string; source: LogSource | null; onSourceChange: (s: LogSource) => void }): React.JSX.Element {
   const t = useT()
   const { sid, source } = props
   const { toast } = useUi()
   const [mode, setMode] = useState<'live' | 'search'>('live')
   const [procs, setProcs] = useState<Pm2Process[]>([])
   const [customPath, setCustomPath] = useState('')
+  const recentPaths = useRecent<string>(recentKey('logPath', props.serverId))
+
+  const openPath = async (text: string): Promise<void> => {
+    const files = text.split(/[\s,]+/).filter(Boolean)
+    if (!files.length) return toast(t('Enter a log file path'), 'error')
+    recentPaths.add(files.join(' '))
+    // A single folder path: search everything inside it.
+    if (files.length === 1) {
+      const isDir = await api.sftp.list(sid, files[0]).then((r) => r.path, () => null)
+      if (isDir) return props.onSourceChange({ label: isDir, files: [], dir: isDir })
+    }
+    props.onSourceChange({ label: files.join(', '), files })
+  }
 
   useEffect(() => {
     api.pm2.list(sid).then(setProcs).catch(() => setProcs([]))
@@ -121,23 +136,23 @@ export function LogsPanel(props: { sid: string; source: LogSource | null; onSour
         </select>
         <form
           className="path-form"
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault()
-            const files = customPath.split(/[\s,]+/).filter(Boolean)
-            if (!files.length) return toast(t("Enter a log file path"), 'error')
-            // A single folder path: search everything inside it.
-            if (files.length === 1) {
-              const isDir = await api.sftp.list(sid, files[0]).then((r) => r.path, () => null)
-              if (isDir) return props.onSourceChange({ label: isDir, files: [], dir: isDir })
-            }
-            props.onSourceChange({ label: files.join(', '), files })
+            void openPath(customPath)
           }}
         >
-          <input
+          <HistoryInput
             className="input input-sm mono"
             placeholder={t("…or a log file or folder: /var/log/nginx")}
             value={customPath}
-            onChange={(e) => setCustomPath(e.target.value)}
+            onChange={setCustomPath}
+            items={recentPaths.items.map((text) => ({ text }))}
+            onPick={(i) => {
+              setCustomPath(recentPaths.items[i])
+              void openPath(recentPaths.items[i])
+            }}
+            onRemove={(i) => recentPaths.remove(recentPaths.items[i])}
+            onClear={recentPaths.clear}
           />
         </form>
       </div>
@@ -166,7 +181,7 @@ export function LogsPanel(props: { sid: string; source: LogSource | null; onSour
             )}
           </div>
           <div className="log-mode" hidden={mode !== 'search'}>
-            <SearchView key={source.dir ?? source.files.join('|')} sid={sid} files={source.files} dir={source.dir} />
+            <SearchView key={source.dir ?? source.files.join('|')} sid={sid} serverId={props.serverId} files={source.files} dir={source.dir} />
           </div>
         </>
       )}
@@ -283,11 +298,11 @@ function LiveTail({ sid, files }: { sid: string; files: string[] }): React.JSX.E
       <div className="toolbar">
         {streamId ? (
           <button className="btn btn-sm" onClick={stop}>
-            ■ {t("Stop")}
+            <Icon name="stop" /> {t("Stop")}
           </button>
         ) : (
           <button className="btn btn-sm btn-primary" onClick={start}>
-            ▶ {t("Follow")}
+            <Icon name="play" /> {t("Follow")}
           </button>
         )}
         <label className="check">
@@ -326,7 +341,7 @@ function LiveTail({ sid, files }: { sid: string; files: string[] }): React.JSX.E
 
 const GLOB_KEY = 'serverhub.logGlob'
 
-function SearchView({ sid, files, dir }: { sid: string; files: string[]; dir?: string }): React.JSX.Element {
+function SearchView({ sid, serverId, files, dir }: { sid: string; serverId: string; files: string[]; dir?: string }): React.JSX.Element {
   const t = useT()
   const [glob, setGlob] = useState(() => localStorage.getItem(GLOB_KEY) ?? '*.log*')
   const [recursive, setRecursive] = useState(true)
@@ -342,11 +357,13 @@ function SearchView({ sid, files, dir }: { sid: string; files: string[]; dir?: s
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [searched, setSearched] = useState('')
+  const recent = useRecent<{ q: string; rx: boolean }>(recentKey('logSearch', serverId), { max: 30 })
 
   const search = async (p = pattern, rx = regex): Promise<void> => {
     if (!p.trim()) return
     setPattern(p)
     setRegex(rx)
+    recent.add({ q: p, rx })
     setLoading(true)
     setError('')
     try {
@@ -402,7 +419,17 @@ function SearchView({ sid, files, dir }: { sid: string; files: string[]; dir?: s
           search()
         }}
       >
-        <input className="input input-sm search-input mono" autoFocus placeholder={t("Search text, e.g. Error, 500, userId=123")} value={pattern} onChange={(e) => setPattern(e.target.value)} />
+        <HistoryInput
+          className="input input-sm search-input mono"
+          autoFocus
+          placeholder={t("Search text, e.g. Error, 500, userId=123")}
+          value={pattern}
+          onChange={setPattern}
+          items={recent.items.map((x) => ({ text: x.q, hint: x.rx ? 'regex' : undefined }))}
+          onPick={(i) => void search(recent.items[i].q, recent.items[i].rx)}
+          onRemove={(i) => recent.remove(recent.items[i])}
+          onClear={recent.clear}
+        />
         <button className="btn btn-sm btn-primary" type="submit" disabled={loading}>
           {loading ? <Spinner /> : 'Search'}
         </button>

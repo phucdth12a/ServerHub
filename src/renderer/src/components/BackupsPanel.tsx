@@ -3,6 +3,7 @@ import type { BackupProfile, BackupProfileInput, BackupRun, ServerProfile } from
 import { api, errMsg, fmtBytes, fmtDate, fmtDuration } from '../lib'
 import { Modal, shortPaths, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { Icon } from '../icons'
 
 const ENGINES: { id: BackupProfile['engine']; label: string; tool: string }[] = [
   { id: 'mysql', label: 'MySQL / MariaDB', tool: 'mysqldump' },
@@ -149,7 +150,7 @@ export function BackupsPanel({ serverId, server }: { serverId: string; server: S
                       {t('Restore…')}
                     </button>{' '}
                     <button className="icon-btn" onClick={(e) => rowMenu(e, p)}>
-                      ⋯
+                      <Icon name="more" />
                     </button>
                   </td>
                 </tr>
