@@ -3024,6 +3024,20 @@ kbd {
 .term-hist .hist-list {
   max-height: 320px;
 }
+/* .dropdown-menu makes every button a full-width row; these sit inside a row. */
+.term-hist .hist-x,
+.term-hist .hist-foot .link {
+  flex: none;
+  width: auto;
+  padding: 2px;
+}
+.term-hist .hist-x {
+  display: inline-flex;
+  color: var(--muted);
+}
+.term-hist .hist-foot .link {
+  color: var(--accent);
+}
 .term-hist .hist-item .hist-x {
   visibility: hidden;
 }
