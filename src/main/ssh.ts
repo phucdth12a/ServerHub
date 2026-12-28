@@ -41,6 +41,10 @@ interface Session {
   ended: boolean
   attempt: number
   retryTimer?: ReturnType<typeof setTimeout>
+  /** Separate connection for file transfers (see leaseTransfer), while one is open or opening. */
+  xfer?: Promise<TransferConn>
+  /** A second login failed (one-time codes, login limits…): transfers use the session's own connection. */
+  xferUnavailable?: boolean
 }
 
 const sessions = new Map<string, Session>()
@@ -453,6 +457,8 @@ export function disconnect(sessionId: string): void {
   s.ended = true
   clearTimeout(s.retryTimer)
   sessions.delete(sessionId)
+  s.xfer?.then(closeTransferConn, () => undefined)
+  s.xfer = undefined
   for (const ch of s.channels.values()) ch.close()
   s.client.end()
   for (const h of s.hops) h.end()
@@ -593,15 +599,13 @@ function call<T = void>(w: SFTPWrapper, fn: (cb: (e?: Error | null, r?: T) => vo
   })
 }
 
-function sftp(s: Session): Promise<SFTPWrapper> {
-  if (s.sftp) return Promise.resolve(s.sftp)
+/** Open an SFTP channel whose pending requests fail when it closes (see call). */
+function openSftp(client: Client): Promise<SFTPWrapper> {
   return new Promise((resolve, reject) => {
-    s.client.sftp((err, w) => {
+    client.sftp((err, w) => {
       if (err) return reject(err)
-      s.sftp = w
       pendingCalls.set(w, new Set())
       w.on('close', () => {
-        s.sftp = undefined
         const waiting = pendingCalls.get(w)
         pendingCalls.delete(w)
         for (const fail of waiting ?? []) fail(new Error('Connection lost'))
@@ -609,6 +613,115 @@ function sftp(s: Session): Promise<SFTPWrapper> {
       resolve(w)
     })
   })
+}
+
+/** The session's SFTP channel, for browsing and small reads / writes. */
+function sftp(s: Session): Promise<SFTPWrapper> {
+  if (s.sftp) return Promise.resolve(s.sftp)
+  return openSftp(s.client).then((w) => {
+    s.sftp = w
+    // Only forget it if it is still the current one: a newer channel may have replaced it.
+    w.on('close', () => {
+      if (s.sftp === w) s.sftp = undefined
+    })
+    return w
+  })
+}
+
+interface TransferConn {
+  client: Client
+  sftp: SFTPWrapper
+  /** Transfers using it now. */
+  users: number
+  /** Closes it once no transfer has used it for XFER_IDLE_MS. */
+  idle?: ReturnType<typeof setTimeout>
+  closing: boolean
+}
+
+/** How long an unused transfer connection stays open, so back-to-back transfers skip the login. */
+const XFER_IDLE_MS = 30_000
+
+function closeTransferConn(c: TransferConn): void {
+  c.closing = true
+  clearTimeout(c.idle)
+  c.client.end() // its jump hosts close with it (openWithConfig)
+}
+
+/**
+ * Bulk transfers run on a connection of their own, opened when needed and closed soon after.
+ * Uploads on a session's connection that had sat idle for a long time got very slow. Likely causes live
+ * in the TCP connection itself, not in this code: after idling it restarts from a small congestion
+ * window, and a router / firewall that forgot it while it was quiet can lose its window scaling and cap
+ * it near 64 KB per round trip. A fresh connection avoids all of that, and keeps the terminal and file
+ * list responsive while a big transfer runs.
+ * Resolves undefined when a second login is not possible; the caller then uses the session's channel.
+ */
+async function leaseTransfer(s: Session): Promise<TransferConn | undefined> {
+  for (let tries = 0; tries < 2 && !s.xferUnavailable && !s.ended; tries++) {
+    if (!s.xfer) {
+      const p: Promise<TransferConn> = openClient(s.serverId).then(async ({ client }) => {
+        let w: SFTPWrapper
+        try {
+          w = await openSftp(client)
+        } catch (e) {
+          client.end()
+          throw e
+        }
+        const c: TransferConn = { client, sftp: w, users: 0, closing: false }
+        client.on('close', () => {
+          c.closing = true
+          clearTimeout(c.idle)
+          if (s.xfer === p) s.xfer = undefined
+        })
+        return c
+      })
+      s.xfer = p
+      p.catch(() => {
+        if (s.xfer === p) s.xfer = undefined
+        s.xferUnavailable = true
+      })
+    }
+    const p = s.xfer
+    let c: TransferConn
+    try {
+      c = await p
+    } catch {
+      return undefined
+    }
+    if (s.ended) {
+      closeTransferConn(c)
+      return undefined
+    }
+    // Closed (or closing) while we waited: open another.
+    if (c.closing || !pendingCalls.has(c.sftp)) {
+      if (s.xfer === p) s.xfer = undefined
+      continue
+    }
+    clearTimeout(c.idle)
+    c.users++
+    return c
+  }
+  return undefined
+}
+
+function releaseTransfer(s: Session, c: TransferConn): void {
+  if (--c.users > 0) return
+  clearTimeout(c.idle)
+  c.idle = setTimeout(() => {
+    if (c.users) return
+    closeTransferConn(c)
+  }, XFER_IDLE_MS)
+}
+
+/** Run a bulk transfer on the transfer connection, or on the session's own when there is none. */
+async function withTransferSftp<T>(s: Session, job: (w: SFTPWrapper) => Promise<T>): Promise<T> {
+  const c = await leaseTransfer(s)
+  if (!c) return job(await sftp(get(s.id)))
+  try {
+    return await job(c.sftp)
+  } finally {
+    releaseTransfer(s, c)
+  }
 }
 
 function realpath(s: Session, p: string): Promise<string> {
@@ -1041,8 +1154,11 @@ async function lanes<T extends { size: number }>(items: T[], job: (item: T) => P
 interface PoolFile {
   rel: string
   size: number
-  /** Resolves 'skipped' when the file was left alone (it already exists on the other side). */
-  run: (step: (transferred: number) => void) => Promise<void | 'skipped'>
+  /**
+   * Resolves 'skipped' when the file was left alone (it already exists on the other side).
+   * Takes the channel rather than keeping one: a retry runs later, on another connection.
+   */
+  run: (w: SFTPWrapper, step: (transferred: number) => void) => Promise<void | 'skipped'>
 }
 
 /**
@@ -1061,7 +1177,7 @@ export function retryFailed(transferId: string): string {
   const id = randomUUID()
   const token = { cancelled: false, sessionId: f.sessionId }
   transferTokens.set(id, token)
-  runPool(s, id, f.files, token)
+  withTransferSftp(s, (w) => runPool(s, w, id, f.files, token))
     .catch((e) => failTransfer(s, id, e))
     .finally(() => transferTokens.delete(id))
   return id
@@ -1074,7 +1190,7 @@ export function activeTransfers(sessionId?: string): number {
   return n
 }
 
-async function runPool(s: Session, transferId: string, files: PoolFile[], token: { cancelled: boolean }): Promise<void> {
+async function runPool(s: Session, w: SFTPWrapper, transferId: string, files: PoolFile[], token: { cancelled: boolean }): Promise<void> {
   // Shrinks as files are skipped, so progress and speed count only what is really sent.
   let total = files.reduce((a, f) => a + f.size, 0)
   const inflight = new Map<string, number>()
@@ -1130,14 +1246,14 @@ async function runPool(s: Session, transferId: string, files: PoolFile[], token:
       let error: string | undefined
       let wasSkipped = false
       try {
-        wasSkipped = (await file.run(step)) === 'skipped'
+        wasSkipped = (await file.run(w, step)) === 'skipped'
       } catch (e) {
         error = (e as Error).message
         // One retry: flaky links drop the odd request. Pointless once cancelled or disconnected.
         if (!token.cancelled && !/Connection lost|Cancelled/.test(error)) {
           inflight.set(file.rel, 0)
           try {
-            wasSkipped = (await file.run(step)) === 'skipped'
+            wasSkipped = (await file.run(w, step)) === 'skipped'
             error = undefined
           } catch (e2) {
             error = (e2 as Error).message
@@ -1212,52 +1328,65 @@ export async function upload(
   const token = { cancelled: false, sessionId }
   transferTokens.set(transferId, token)
   try {
-    const w = await sftp(s)
-    let walked = await Promise.all(localPaths.map((p) => walkLocal(p, ignore)))
-    if (policy === 'rename') {
-      const taken = new Set((await call<{ filename: string }[]>(w, (cb) => w.readdir(remoteDir, cb))).map((e) => e.filename))
-      walked = walked.map((items) => {
-        const top = items[0]?.rel
-        if (!top || !taken.has(top)) return (top && taken.add(top), items)
-        const name = freeName(top, taken)
-        taken.add(name)
-        return items.map((i) => ({ ...i, rel: name + i.rel.slice(top.length) }))
-      })
-    }
-    const items = walked.flat()
-    const files = await Promise.all(
-      items.filter((i) => !i.dir).map(async (i) => {
-        const st = await fsp.stat(i.abs)
-        return { ...i, size: st.size, mtime: st.mtimeMs }
-      })
-    )
-    // "exists" is fine; a real failure shows up on the files inside.
-    await mkdirLevels((rel) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, rel), () => res())), items.filter((i) => i.dir).map((i) => i.rel))
-    const budget = new Budget(MAX_INFLIGHT)
-    await runPool(
-      s,
-      transferId,
-      files.map((f) => ({
-        rel: f.rel,
-        size: f.size,
-        run: async (step) => {
-          const target = posix.join(remoteDir, f.rel)
-          if (policy === 'skip' || policy === 'newer') {
-            const remote = await call<Stats>(w, (cb) => w.stat(target, cb)).catch(() => undefined)
-            if (remote && (policy === 'skip' || remote.mtime >= Math.floor(f.mtime / 1000))) return 'skipped'
-          }
-          await putFile(w, f.abs, target, budget, step, token).catch((e: Error) => {
-            throw new Error(`${f.rel}: ${e.message}`)
-          })
-        }
-      })),
-      token
-    )
+    await withTransferSftp(s, (w) => uploadWith(s, w, localPaths, remoteDir, transferId, token, policy, ignore))
   } catch (e) {
     failTransfer(s, transferId, e)
   } finally {
     transferTokens.delete(transferId)
   }
+}
+
+async function uploadWith(
+  s: Session,
+  w: SFTPWrapper,
+  localPaths: string[],
+  remoteDir: string,
+  transferId: string,
+  token: { cancelled: boolean },
+  policy: ConflictPolicy,
+  ignore: string[]
+): Promise<void> {
+  let walked = await Promise.all(localPaths.map((p) => walkLocal(p, ignore)))
+  if (policy === 'rename') {
+    const taken = new Set((await call<{ filename: string }[]>(w, (cb) => w.readdir(remoteDir, cb))).map((e) => e.filename))
+    walked = walked.map((items) => {
+      const top = items[0]?.rel
+      if (!top || !taken.has(top)) return (top && taken.add(top), items)
+      const name = freeName(top, taken)
+      taken.add(name)
+      return items.map((i) => ({ ...i, rel: name + i.rel.slice(top.length) }))
+    })
+  }
+  const items = walked.flat()
+  const files = await Promise.all(
+    items.filter((i) => !i.dir).map(async (i) => {
+      const st = await fsp.stat(i.abs)
+      return { ...i, size: st.size, mtime: st.mtimeMs }
+    })
+  )
+  // "exists" is fine; a real failure shows up on the files inside.
+  await mkdirLevels((rel) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, rel), () => res())), items.filter((i) => i.dir).map((i) => i.rel))
+  const budget = new Budget(MAX_INFLIGHT)
+  await runPool(
+    s,
+    w,
+    transferId,
+    files.map((f) => ({
+      rel: f.rel,
+      size: f.size,
+      run: async (w, step) => {
+        const target = posix.join(remoteDir, f.rel)
+        if (policy === 'skip' || policy === 'newer') {
+          const remote = await call<Stats>(w, (cb) => w.stat(target, cb)).catch(() => undefined)
+          if (remote && (policy === 'skip' || remote.mtime >= Math.floor(f.mtime / 1000))) return 'skipped'
+        }
+        await putFile(w, f.abs, target, budget, step, token).catch((e: Error) => {
+          throw new Error(`${f.rel}: ${e.message}`)
+        })
+      }
+    })),
+    token
+  )
 }
 
 export async function download(sessionId: string, remotePath: string, localPath: string, transferId: string): Promise<void> {
@@ -1265,17 +1394,18 @@ export async function download(sessionId: string, remotePath: string, localPath:
   const token = { cancelled: false, sessionId }
   transferTokens.set(transferId, token)
   try {
-    const w = await sftp(s)
-    const st = await stat(w, remotePath)
-    const name = posix.basename(remotePath)
-    let last = 0
-    await getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), (t) => {
-      const now = Date.now()
-      if (now - last < 100) return
-      last = now
-      send(s, 'transfer:progress', { transferId, file: name, transferred: t, total: st.size } satisfies TransferProgress)
-    }, token)
-    send(s, 'transfer:progress', { transferId, file: name, transferred: st.size, total: st.size, done: true } satisfies TransferProgress)
+    await withTransferSftp(s, async (w) => {
+      const st = await stat(w, remotePath)
+      const name = posix.basename(remotePath)
+      let last = 0
+      await getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), (t) => {
+        const now = Date.now()
+        if (now - last < 100) return
+        last = now
+        send(s, 'transfer:progress', { transferId, file: name, transferred: t, total: st.size } satisfies TransferProgress)
+      }, token)
+      send(s, 'transfer:progress', { transferId, file: name, transferred: st.size, total: st.size, done: true } satisfies TransferProgress)
+    })
   } catch (e) {
     failTransfer(s, transferId, e)
   } finally {
@@ -1283,16 +1413,20 @@ export async function download(sessionId: string, remotePath: string, localPath:
   }
 }
 
-/** Copy a remote file to a local path (no progress events). */
-export async function fetchFile(sessionId: string, remotePath: string, localPath: string): Promise<void> {
-  const w = await sftp(get(sessionId))
-  await getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false })
+/** The SFTP channel for a one-off copy: the transfer connection for big files, else the session's. */
+function copyChannel<T>(sessionId: string, bulk: boolean, job: (w: SFTPWrapper) => Promise<T>): Promise<T> {
+  const s = get(sessionId)
+  return bulk ? withTransferSftp(s, job) : sftp(s).then(job)
 }
 
-/** Copy a local file to a remote path (no progress events). */
-export async function pushFile(sessionId: string, localPath: string, remotePath: string): Promise<void> {
-  const w = await sftp(get(sessionId))
-  await putFile(w, localPath, remotePath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false })
+/** Copy a remote file to a local path (no progress events). `bulk`: a big file, see leaseTransfer. */
+export async function fetchFile(sessionId: string, remotePath: string, localPath: string, bulk = false): Promise<void> {
+  await copyChannel(sessionId, bulk, (w) => getFile(w, remotePath, localPath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false }))
+}
+
+/** Copy a local file to a remote path (no progress events). `bulk`: a big file, see leaseTransfer. */
+export async function pushFile(sessionId: string, localPath: string, remotePath: string, bulk = false): Promise<void> {
+  await copyChannel(sessionId, bulk, (w) => putFile(w, localPath, remotePath, new Budget(MAX_INFLIGHT), () => undefined, { cancelled: false }))
 }
 
 /** A single path segment that is safe to create locally on macOS and Windows. */
@@ -1308,55 +1442,59 @@ export async function downloadTo(sessionId: string, remotePaths: string[], local
   const token = { cancelled: false, sessionId }
   transferTokens.set(transferId, token)
   try {
-    const w = await sftp(s)
-    const items: { abs: string; rel: string; dir: boolean; size: number }[] = []
-    const walk = async (abs: string, rel: string, depth = 0): Promise<void> => {
-      // Names come from the server: a hostile one could send "../x" or "a/b" to write outside localDir.
-      if (rel.split('/').some((seg) => !safeName(seg))) throw new Error(`Refusing unsafe file name from server: ${JSON.stringify(rel)}`)
-      if (depth > 64) throw new Error(`${abs}: folder nesting too deep (symlink loop?)`)
-      const st = await stat(w, abs)
-      if (!st.isDirectory()) {
-        items.push({ abs, rel, dir: false, size: st.size })
-        return
-      }
-      items.push({ abs, rel, dir: true, size: 0 })
-      const list = await call<{ filename: string }[]>(w, (cb) => w.readdir(abs, cb)).catch((e: Error) => {
-        throw new Error(`${abs}: ${e.message}`)
-      })
-      // Sibling folders are listed in parallel: on a slow link each readdir is a round trip.
-      await Promise.all(list.map((it) => walk(posix.join(abs, it.filename), `${rel}/${it.filename}`, depth + 1)))
-    }
-    await Promise.all(remotePaths.map((p) => walk(p, posix.basename(p))))
-    const root = resolve(localDir)
-    const target = (rel: string): string => {
-      const t = join(localDir, ...rel.split('/'))
-      const r = relative(root, t)
-      if (r.startsWith('..') || isAbsolute(r)) throw new Error(`Refusing to write outside ${localDir}`)
-      return t
-    }
-    for (const it of items) target(it.rel) // validate everything before writing anything
-    await mkdirLevels((rel) => fsp.mkdir(target(rel), { recursive: true }).then(() => undefined), items.filter((i) => i.dir).map((i) => i.rel))
-    const budget = new Budget(MAX_INFLIGHT)
-    await runPool(
-      s,
-      transferId,
-      items
-        .filter((i) => !i.dir)
-        .map((f) => ({
-          rel: f.rel,
-          size: f.size,
-          run: (step) =>
-            getFile(w, f.abs, target(f.rel), budget, step, token).catch((e: Error) => {
-              throw new Error(`${f.rel}: ${e.message}`)
-            })
-        })),
-      token
-    )
+    await withTransferSftp(s, (w) => downloadWith(s, w, remotePaths, localDir, transferId, token))
   } catch (e) {
     failTransfer(s, transferId, e)
   } finally {
     transferTokens.delete(transferId)
   }
+}
+
+async function downloadWith(s: Session, w: SFTPWrapper, remotePaths: string[], localDir: string, transferId: string, token: { cancelled: boolean }): Promise<void> {
+  const items: { abs: string; rel: string; dir: boolean; size: number }[] = []
+  const walk = async (abs: string, rel: string, depth = 0): Promise<void> => {
+    // Names come from the server: a hostile one could send "../x" or "a/b" to write outside localDir.
+    if (rel.split('/').some((seg) => !safeName(seg))) throw new Error(`Refusing unsafe file name from server: ${JSON.stringify(rel)}`)
+    if (depth > 64) throw new Error(`${abs}: folder nesting too deep (symlink loop?)`)
+    const st = await stat(w, abs)
+    if (!st.isDirectory()) {
+      items.push({ abs, rel, dir: false, size: st.size })
+      return
+    }
+    items.push({ abs, rel, dir: true, size: 0 })
+    const list = await call<{ filename: string }[]>(w, (cb) => w.readdir(abs, cb)).catch((e: Error) => {
+      throw new Error(`${abs}: ${e.message}`)
+    })
+    // Sibling folders are listed in parallel: on a slow link each readdir is a round trip.
+    await Promise.all(list.map((it) => walk(posix.join(abs, it.filename), `${rel}/${it.filename}`, depth + 1)))
+  }
+  await Promise.all(remotePaths.map((p) => walk(p, posix.basename(p))))
+  const root = resolve(localDir)
+  const target = (rel: string): string => {
+    const t = join(localDir, ...rel.split('/'))
+    const r = relative(root, t)
+    if (r.startsWith('..') || isAbsolute(r)) throw new Error(`Refusing to write outside ${localDir}`)
+    return t
+  }
+  for (const it of items) target(it.rel) // validate everything before writing anything
+  await mkdirLevels((rel) => fsp.mkdir(target(rel), { recursive: true }).then(() => undefined), items.filter((i) => i.dir).map((i) => i.rel))
+  const budget = new Budget(MAX_INFLIGHT)
+  await runPool(
+    s,
+    w,
+    transferId,
+    items
+      .filter((i) => !i.dir)
+      .map((f) => ({
+        rel: f.rel,
+        size: f.size,
+        run: (w, step) =>
+          getFile(w, f.abs, target(f.rel), budget, step, token).catch((e: Error) => {
+            throw new Error(`${f.rel}: ${e.message}`)
+          })
+      })),
+    token
+  )
 }
 
 // ---------------------------------------------------------------- PM2
@@ -1658,9 +1796,18 @@ export async function uploadTree(
   token: Cancellable
 ): Promise<void> {
   const s = get(sessionId)
-  const w = await sftp(s)
   const mk = await exec(sessionId, `mkdir -p -- ${q(remoteDir)}`)
   if (mk.code !== 0) throw new Error(`Cannot create ${remoteDir}: ${mk.stderr.trim()}`)
+  await withTransferSftp(s, (w) => uploadTreeWith(w, tree, remoteDir, onProgress, token))
+}
+
+async function uploadTreeWith(
+  w: SFTPWrapper,
+  tree: { files: TreeFile[]; dirs: string[] },
+  remoteDir: string,
+  onProgress: (transferred: number, total: number, file: string) => void,
+  token: Cancellable
+): Promise<void> {
   // "exists" is fine; a real failure shows up on the files inside.
   await mkdirLevels((d) => new Promise<void>((res) => w.mkdir(posix.join(remoteDir, d), () => res())), tree.dirs)
   const total = tree.files.reduce((a, f) => a + f.size, 0)

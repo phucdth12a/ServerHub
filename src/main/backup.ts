@@ -233,7 +233,7 @@ async function backupNow(serverId: string, p: Job, scheduled: boolean, retriesLe
     const file = join(p.localDir, `${filePrefix(p)}${stamp()}.${ext}`)
     // Under another name until complete: a cut download must not count as a backup.
     part = `${file}.part`
-    await ssh.fetchFile(sid, tmp, part)
+    await ssh.fetchFile(sid, tmp, part, true)
     await fsp.rename(part, file)
     part = ''
     await prune(p)
@@ -342,7 +342,7 @@ async function restoreNow(serverId: string, p: Job, localFile: string, size: num
     ;({ sid, own } = await acquire(serverId))
     tmp = await remoteTemp(sid, 'restore', size / 1024 + 10 * 1024)
     emit({ serverId, profileId, status: 'running', message: 'Uploading…' })
-    await ssh.pushFile(sid, localFile, tmp)
+    await ssh.pushFile(sid, localFile, tmp, true)
     emit({ serverId, profileId, status: 'running', message: 'Restoring…' })
     // Keep the extension so the right reader is used.
     const gz = /\.gz$/i.test(localFile)
