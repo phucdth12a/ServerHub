@@ -22,6 +22,8 @@ import * as local from './local'
 import * as sshconfig from './sshconfig'
 import { store } from './store'
 import * as tunnels from './tunnels'
+import * as pm2tools from './pm2tools'
+import * as termlog from './termlog'
 
 /** Everything still running (in one session, or anywhere), for the close warnings. */
 export function busySummary(sessionId?: string): BusySummary {
@@ -60,6 +62,10 @@ export function registerIpc(): void {
   ipcMain.handle('servers:test', (_e, input: ServerProfileInput) => ssh.testConnection(input))
   ipcMain.handle('keys:list', () => keys.listLocalKeys())
   ipcMain.handle('keys:generate', (_e, label: string, passphrase?: string) => keys.generateKey(label, passphrase))
+  ipcMain.handle('keys:authorized', (_e, sid: string) => keys.listAuthorizedKeys(sid))
+  ipcMain.handle('keys:authorize', (_e, sid: string, line: string) => logged(sid, 'add SSH key', line.trim().split(/\s+/).slice(2).join(' ') || line.trim().slice(0, 30), () => keys.addAuthorizedKey(sid, line)))
+  ipcMain.handle('keys:authorizeLocal', (_e, sid: string, keyPath: string) => logged(sid, 'add SSH key', keyPath, () => keys.authorizeLocalKey(sid, keyPath)))
+  ipcMain.handle('keys:revoke', (_e, sid: string, fingerprint: string, label: string) => logged(sid, 'remove SSH key', `${label} ${fingerprint}`.trim(), () => keys.removeAuthorizedKey(sid, fingerprint)))
   ipcMain.handle('keys:setup', (_e, serverId: string, keyPath: string, passphrase: string | undefined, keepSudo: boolean) =>
     keys.setupKeyLogin(serverId, keyPath, passphrase, keepSudo)
   )
@@ -239,6 +245,9 @@ export function registerIpc(): void {
     ssh.openShell(sessionId, cols, rows, cwd)
   )
   ipcMain.on('shell:write', (_e, sessionId: string, shellId: string, data: string) => ssh.shellWrite(sessionId, shellId, data))
+  ipcMain.handle('termlog:start', (e, name: string, header: string) => termlog.startLog(e.sender, name, header))
+  ipcMain.on('termlog:write', (_e, id: string, text: string) => termlog.writeLog(id, text))
+  ipcMain.on('termlog:stop', (_e, id: string, footer?: string) => termlog.stopLog(id, footer))
   ipcMain.on('shell:resize', (_e, sessionId: string, shellId: string, cols: number, rows: number) =>
     ssh.shellResize(sessionId, shellId, cols, rows)
   )
@@ -324,6 +333,12 @@ export function registerIpc(): void {
   ipcMain.handle('pm2:batch', (_e, sessionId: string, action: string, names: string[], flags?: string[]) =>
     logged(sessionId, `pm2 ${action}`, names.join(', '), () => ssh.pm2Batch(sessionId, action, names, flags), (r) => r.results.every((x) => x.ok))
   )
+  ipcMain.handle('pm2:health', (_e, sessionId: string) => pm2tools.pm2Health(sessionId))
+  ipcMain.handle('pm2:startup', (_e, sessionId: string) => logged(sessionId, 'pm2 startup', undefined, () => pm2tools.pm2Startup(sessionId), (r) => r.code === 0))
+  ipcMain.handle('pm2:installLogrotate', (_e, sessionId: string) =>
+    logged(sessionId, 'pm2 install pm2-logrotate', undefined, () => pm2tools.pm2InstallLogrotate(sessionId), (r) => r.code === 0)
+  )
+  ipcMain.handle('metrics:apps', (_e, serverId: string, sinceMs: number, only?: string) => metrics.appHistory(serverId, sinceMs, only))
   ipcMain.handle('logs:search', (_e, sessionId: string, opts: LogSearchOptions) => ssh.logSearch(sessionId, opts))
   ipcMain.handle('logs:tail', (_e, sessionId: string, file: string, lines: number) => ssh.logTail(sessionId, file, lines))
   ipcMain.handle('logs:follow', (_e, sessionId: string, files: string[], lines: number) => ssh.logFollow(sessionId, files, lines))

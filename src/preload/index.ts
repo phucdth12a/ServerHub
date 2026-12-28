@@ -5,6 +5,9 @@ import type {
   BusySummary,
   AlertChannels,
   AlertEntry,
+  AppMetricPoint,
+  AuthorizedKey,
+  Pm2Health,
   LockConfig,
   ServerHealth,
   BackupEvent,
@@ -112,7 +115,9 @@ const api = {
   },
 
   metrics: {
-    history: (serverId: string, sinceMs: number): Promise<MetricPoint[]> => ipcRenderer.invoke('metrics:history', serverId, sinceMs)
+    history: (serverId: string, sinceMs: number): Promise<MetricPoint[]> => ipcRenderer.invoke('metrics:history', serverId, sinceMs),
+    /** Per PM2 app: CPU and memory, one point a minute while connected. */
+    apps: (serverId: string, sinceMs: number, only?: string): Promise<Record<string, AppMetricPoint[]>> => ipcRenderer.invoke('metrics:apps', serverId, sinceMs, only)
   },
 
   channels: {
@@ -172,7 +177,14 @@ const api = {
     generate: (label: string, passphrase?: string): Promise<string> => ipcRenderer.invoke('keys:generate', label, passphrase),
     /** Install the key on a password server and switch it to key login. */
     setup: (serverId: string, keyPath: string, passphrase: string | undefined, keepPasswordForSudo: boolean): Promise<KeySetupResult> =>
-      ipcRenderer.invoke('keys:setup', serverId, keyPath, passphrase, keepPasswordForSudo)
+      ipcRenderer.invoke('keys:setup', serverId, keyPath, passphrase, keepPasswordForSudo),
+    /** ~/.ssh/authorized_keys of the SSH user on the server. */
+    authorized: (sid: string): Promise<AuthorizedKey[]> => ipcRenderer.invoke('keys:authorized', sid),
+    /** Resolves false when the key was there already. */
+    authorize: (sid: string, line: string): Promise<boolean> => ipcRenderer.invoke('keys:authorize', sid, line),
+    /** Add one of this computer's keys (a path from list()). */
+    authorizeLocal: (sid: string, keyPath: string): Promise<boolean> => ipcRenderer.invoke('keys:authorizeLocal', sid, keyPath),
+    revoke: (sid: string, fingerprint: string, label: string): Promise<void> => ipcRenderer.invoke('keys:revoke', sid, fingerprint, label)
   },
 
   services: {
@@ -252,6 +264,13 @@ const api = {
     onClosed: (cb: (id: string) => void) => on<[string]>('shell:closed', cb)
   },
 
+  /** Terminal session logs: the file is chosen in a save dialog; the page only gets an id. */
+  termlog: {
+    start: (name: string, header: string): Promise<{ id: string; path: string } | null> => ipcRenderer.invoke('termlog:start', name, header),
+    write: (id: string, text: string): void => ipcRenderer.send('termlog:write', id, text),
+    stop: (id: string, footer?: string): void => ipcRenderer.send('termlog:stop', id, footer)
+  },
+
   sftp: {
     list: (sid: string, path: string): Promise<{ path: string; entries: RemoteEntry[] }> => ipcRenderer.invoke('sftp:list', sid, path),
     read: (sid: string, path: string): Promise<string> => ipcRenderer.invoke('sftp:read', sid, path),
@@ -288,7 +307,11 @@ const api = {
       ipcRenderer.invoke('pm2:action', sid, action, target, flags),
     /** Same action on several apps, one after another. */
     batch: (sid: string, action: string, names: string[], flags?: string[]): Promise<Pm2BatchResult> =>
-      ipcRenderer.invoke('pm2:batch', sid, action, names, flags)
+      ipcRenderer.invoke('pm2:batch', sid, action, names, flags),
+    /** Saved list vs running apps, boot script, log rotation. */
+    health: (sid: string): Promise<Pm2Health> => ipcRenderer.invoke('pm2:health', sid),
+    startup: (sid: string): Promise<ExecResult> => ipcRenderer.invoke('pm2:startup', sid),
+    installLogrotate: (sid: string): Promise<ExecResult> => ipcRenderer.invoke('pm2:installLogrotate', sid)
   },
 
   logs: {

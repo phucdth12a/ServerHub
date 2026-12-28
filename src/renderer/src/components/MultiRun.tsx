@@ -5,6 +5,7 @@ import type { OpenSession } from '../App'
 import { api, errMsg, RISKY_COMMAND, stripAnsi } from '../lib'
 import { Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
+import { HistoryInput, useRecent } from './HistoryInput'
 
 interface Result {
   state: 'connecting' | 'running' | 'done' | 'error'
@@ -31,6 +32,8 @@ export function MultiRun(props: {
     }
   })
   const [cmd, setCmd] = useState('')
+  // Not per server: the same command goes to many.
+  const recent = useRecent<string>('serverhub.recent.multirun', { max: 40 })
   const [results, setResults] = useState<Record<string, Result>>({})
   const [running, setRunning] = useState(false)
   const [snippets, setSnippets] = useState<Snippet[]>([])
@@ -79,6 +82,7 @@ export function MultiRun(props: {
       production: risky && prod.length === 1
     })
     if (!ok) return
+    recent.add(cmd.trim())
     setRunning(true)
     setResults(Object.fromEntries(targets.map((s) => [s.id, { state: 'connecting' } as Result])))
     await Promise.all(
@@ -155,11 +159,14 @@ export function MultiRun(props: {
           </div>
         )}
         <div className="input-row">
-          <input
+          <HistoryInput
             className="input mono"
             value={cmd}
-            placeholder="uptime && df -h / && pm2 ls"
-            onChange={(e) => setCmd(e.target.value)}
+            placeholder={t('uptime && df -h / && pm2 ls (↓ for recent)')}
+            onChange={setCmd}
+            items={recent.items.map((text) => ({ text }))}
+            onRemove={(i) => recent.remove(recent.items[i])}
+            onClear={recent.clear}
             onKeyDown={(e) => e.key === 'Enter' && !running && run()}
           />
           <button className="btn btn-primary" disabled={running || !cmd.trim() || !picked.size} onClick={run}>

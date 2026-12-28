@@ -48,12 +48,18 @@ export async function quickStats(sid: string): Promise<QuickStats> {
   const b = ticks(sec.CPU2?.[0])
   const [memTotal = 0, memUsed = 0] = (sec.MEM?.[0] ?? '').trim().split(/\s+/).map(Number)
   let pm2: QuickStats['pm2'] = null
+  const pm2Apps: Record<string, [number, number]> = {}
   const raw = sec.PM2?.[0]
   if (raw?.trim().startsWith('[')) {
     try {
-      const list = JSON.parse(raw) as { pm2_env?: { status?: string; restart_time?: number } }[]
+      const list = JSON.parse(raw) as { name?: string; monit?: { cpu?: number; memory?: number }; pm2_env?: { status?: string; restart_time?: number; pmx_module?: boolean } }[]
       pm2 = { total: list.length, online: 0, errored: 0, stopped: 0, restarts: 0 }
       for (const p of list) {
+        if (p.name && !p.pm2_env?.pmx_module) {
+          const cur = (pm2Apps[p.name] ??= [0, 0])
+          cur[0] = Math.round((cur[0] + (Number(p.monit?.cpu) || 0)) * 10) / 10
+          cur[1] += Number(p.monit?.memory) || 0
+        }
         const st = p.pm2_env?.status
         if (st === 'online') pm2.online++
         else if (st === 'errored') pm2.errored++
@@ -74,7 +80,8 @@ export async function quickStats(sid: string): Promise<QuickStats> {
     }),
     load: sec.LOAD?.[0]?.trim() ?? '',
     uptime: Number(sec.UPTIME?.[0] ?? 0) * 1000,
-    pm2
+    pm2,
+    pm2Apps: pm2 ? pm2Apps : undefined
   }
 }
 

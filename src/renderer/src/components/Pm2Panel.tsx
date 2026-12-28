@@ -6,12 +6,21 @@ import type { LogSource } from './LogsPanel'
 import { useT } from '../i18n'
 import { HistoryInput, recentKey, useRecent } from './HistoryInput'
 import { Icon } from '../icons'
+import { AppChart, Pm2HealthBanner, Sparkline, useAppMetrics } from './Pm2Extras'
 
 /** Quote an app name for the shell when needed. */
 const shq = (s: string): string => (/^[\w.@:/=+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`)
 
 /** pm2 sub-commands that never end: they belong in the Logs tab or the terminal. */
 const STREAMING = new Set(['logs', 'log', 'monit', 'dash', 'dashboard', 'attach'])
+
+/** pm2 sub-commands offered while the first word is typed. */
+const SUBCOMMANDS = [
+  'ls', 'start', 'restart', 'reload', 'stop', 'delete', 'describe', 'env', 'scale', 'flush', 'reset', 'save', 'resurrect',
+  'startup', 'unstartup', 'update', 'reloadLogs', 'ping', 'report', 'prettylist', 'sendSignal', 'install', 'set', 'conf'
+]
+/** Sub-commands whose next word is an app: the app names are offered there. */
+const TAKES_APP = new Set(['restart', 'reload', 'stop', 'delete', 'del', 'describe', 'show', 'info', 'flush', 'reset', 'scale', 'start', 'sendSignal'])
 
 export function Pm2Panel(props: { sid: string; serverId: string; active: boolean; onOpenLogs: (s: LogSource) => void }): React.JSX.Element {
   const t = useT()
@@ -28,7 +37,32 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
   // Every pm2 command run here (typed or by a button), newest first, to run again quickly.
   const recent = useRecent<string>(recentKey('pm2', props.serverId), { max: 40 })
   const [cmd, setCmd] = useState('')
+  // Bumped after every action: the reboot / save check runs again.
+  const [version, setVersion] = useState(0)
+  const appMetrics = useAppMetrics(props.serverId, props.active)
   const cmdRef = useRef<HTMLInputElement>(null)
+  // Completions for what is typed: a sub-command, then an app name. Recent commands come first.
+  const suggestions = useMemo(() => {
+    const m = /^(pm2\s+)?(.*)$/.exec(cmd)!
+    const lead = m[1] ?? ''
+    const rest = m[2]
+    const out: { text: string; hint?: string; fixed: true }[] = []
+    const first = /^(\S*)$/.exec(rest)
+    if (first && first[1]) {
+      for (const sub of SUBCOMMANDS) if (sub.startsWith(first[1]) && sub !== first[1]) out.push({ text: `${lead}${sub} `, fixed: true })
+    }
+    const app = /^(\S+)\s+(\S*)$/.exec(rest)
+    if (app && TAKES_APP.has(app[1])) {
+      const seen = new Set<string>()
+      for (const p of [{ name: 'all', status: '' }, ...(procs ?? [])]) {
+        if (seen.has(p.name) || !p.name.startsWith(app[2]) || p.name === app[2]) continue
+        seen.add(p.name)
+        out.push({ text: `${lead}${app[1]} ${shq(p.name)}`, hint: p.status || t('every app'), fixed: true })
+      }
+    }
+    return out
+  }, [cmd, procs, t])
+  const cmdItems = [...recent.items.map((text) => ({ text })), ...suggestions.filter((x) => !recent.items.includes(x.text.trim()))]
 
   const load = useCallback(async () => {
     try {
@@ -73,6 +107,7 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
       toast(errMsg(e), 'error')
     } finally {
       setBusy(null)
+      setVersion((v) => v + 1)
     }
   }
 
@@ -102,8 +137,24 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
       toast(errMsg(e), 'error')
     } finally {
       setBusy(null)
+      setVersion((v) => v + 1)
       cmdRef.current?.focus()
     }
+  }
+
+  /** Change the number of instances of a cluster app. */
+  const scale = async (p: Pm2Process): Promise<void> => {
+    const current = (procs ?? []).filter((x) => x.name === p.name).length
+    const v = await ask({
+      title: t('Scale "{name}"', { name: p.name }),
+      message: t('Number of instances (now {n}). "+2" adds two, "max" uses every CPU core.', { n: current }),
+      input: String(current),
+      confirmText: t('Scale')
+    })
+    if (typeof v !== 'string') return
+    const n = v.trim()
+    if (!/^(\+?\d{1,3}|max)$/.test(n)) return toast(t('Enter a number, +N or max'), 'error')
+    await runTyped(`scale ${shq(p.name)} ${n}`)
   }
 
   /** Same action on every selected app, one after another (a rolling reload). */
@@ -132,6 +183,7 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
       toast(errMsg(e), 'error')
     } finally {
       setBusy(null)
+      setVersion((v) => v + 1)
     }
   }
 
@@ -199,8 +251,8 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
           inputRef={cmdRef}
           value={cmd}
           onChange={setCmd}
-          items={recent.items.map((text) => ({ text }))}
-          onRemove={(i) => recent.remove(recent.items[i])}
+          items={cmdItems}
+          onRemove={(i) => recent.remove(cmdItems[i].text)}
           onClear={recent.clear}
           placeholder={t('start ecosystem.config.js --env production · restart api · scale web 4 … (↓ for recent)')}
         />
@@ -210,6 +262,7 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
       </form>
 
       {error && <div className="banner banner-error">{error}</div>}
+      {!!procs?.length && <Pm2HealthBanner sid={sid} serverId={props.serverId} active={props.active} version={version} onOutput={setOutput} />}
       {!procs && !error && (
         <div>
           <Spinner /> {t('Loading pm2 processes…')}
@@ -312,7 +365,12 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
                       <span className={`badge badge-${p.status}`}>{p.status}</span>
                     </td>
                     <td className="num">{p.cpu}%</td>
-                    <td className="num">{fmtBytes(p.memory)}</td>
+                    <td className="num">
+                      <span className="mem-cell">
+                        <Sparkline points={appMetrics[p.name]} title={t('Memory, last hour (all instances)')} />
+                        {fmtBytes(p.memory)}
+                      </span>
+                    </td>
                     <td className="num">{p.uptime ? fmtDuration(Date.now() - p.uptime) : '-'}</td>
                     <td className={`num ${p.restarts > 10 ? 'bad' : ''}`}>{p.restarts}</td>
                     <td className="muted">
@@ -362,7 +420,19 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
                             </>
                           )}
                         </dl>
+                        <AppChart serverId={props.serverId} name={p.name} />
                         <div className="detail-actions">
+                          <button className="btn btn-xs" disabled={!!busy} onClick={() => runTyped(`describe ${shq(p.name)}`)} title={t('Everything pm2 knows about the app: paths, restarts, interpreter, git revision…')}>
+                            {t('Describe')}
+                          </button>
+                          <button className="btn btn-xs" disabled={!!busy} onClick={() => runTyped(`env ${p.pm_id}`)} title={t('The environment variables this instance runs with')}>
+                            {t('Environment')}
+                          </button>
+                          {p.mode === 'cluster' && (
+                            <button className="btn btn-xs" disabled={!!busy} onClick={() => scale(p)}>
+                              {t('Scale…')}
+                            </button>
+                          )}
                           <button className="btn btn-xs" disabled={!!busy} onClick={() => run('flush', p.name, { confirm: t('Empty the log files of "{name}"?', { name: p.name }) })}>
                             {t("Flush logs")}
                           </button>
@@ -391,7 +461,11 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
         <div className="output-panel">
           <div className="output-head">
             <span className={output.ok ? 'ok' : 'bad'}>$ {output.title}</span>
-            <button className="icon-btn" onClick={() => setOutput(null)}>
+            <div className="spacer" />
+            <button className="icon-btn" title={t('Copy')} onClick={() => (navigator.clipboard.writeText(output.text), toast(t('Copied'), 'success'))}>
+              <Icon name="copy" />
+            </button>
+            <button className="icon-btn" title={t('Close')} onClick={() => setOutput(null)}>
               <Icon name="x" />
             </button>
           </div>
@@ -403,6 +477,5 @@ export function Pm2Panel(props: { sid: string; serverId: string; active: boolean
 }
 
 function FragmentRow({ children }: { children: React.ReactNode }): React.JSX.Element {
-  const t = useT()
   return <>{children}</>
 }

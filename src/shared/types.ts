@@ -153,6 +153,8 @@ export interface MetricPoint {
   /** Fullest disk, %. */
   disk: number | null
   load: number | null
+  /** Per PM2 app: [cpu %, memory bytes], instances added up. Stripped before sending charts of the server. */
+  apps?: Record<string, [number, number]>
 }
 
 export interface SiteCheck {
@@ -301,6 +303,8 @@ export interface QuickStats {
   load: string
   uptime: number
   pm2: { total: number; online: number; errored: number; stopped: number; restarts: number } | null
+  /** Per PM2 app (not modules): [cpu %, memory bytes], instances added up. */
+  pm2Apps?: Record<string, [number, number]>
   error?: string
 }
 
@@ -549,6 +553,46 @@ export interface Pm2Process {
   errLog?: string
   version?: string
   namespace?: string
+}
+
+/** Whether pm2 survives a reboot and keeps its logs in check (PM2 tab banner). */
+export interface Pm2Health {
+  /** Apps running now (not pm2 modules). null when pm2 could not be read. */
+  running: string[] | null
+  /** Apps in the saved list (~/.pm2/dump.pm2) that `pm2 resurrect` restores after a reboot. null when unreadable. */
+  saved: string[] | null
+  /** `pm2 save` was never run. */
+  neverSaved: boolean
+  /** Running but not saved, and saved but not running. */
+  unsaved: string[]
+  missing: string[]
+  /** Boot scripts made by `pm2 startup`, e.g. pm2-deploy (enabled). */
+  startup: { name: string; enabled: boolean }[]
+  /** pm2-logrotate module, or a /etc/logrotate.d/pm2-* file from `pm2 logrotate`. */
+  logrotate: 'module' | 'system' | null
+  /** Size of ~/.pm2/logs in bytes, null when unknown. */
+  logBytes: number | null
+  user: string
+}
+
+/** One minute of an app's usage (all its instances together). */
+export interface AppMetricPoint {
+  t: number
+  cpu: number
+  /** Bytes. */
+  mem: number
+}
+
+/** A line of ~/.ssh/authorized_keys. */
+export interface AuthorizedKey {
+  type: string
+  /** SHA256:… as `ssh-keygen -l` prints it. */
+  fingerprint: string
+  comment: string
+  /** from="…", command="…", no-pty… */
+  options: string
+  /** The key ServerHub logs in with on this server. */
+  current: boolean
 }
 
 export interface Pm2BatchResult {

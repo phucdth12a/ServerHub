@@ -13,6 +13,20 @@ function read<T>(key: string): T[] {
   }
 }
 
+function write<T>(key: string, next: T[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(next))
+  } catch {
+    /* storage full: history is best effort */
+  }
+  window.dispatchEvent(new CustomEvent(EVENT, { detail: key }))
+}
+
+/** Add an entry to a recent list from outside React (e.g. a terminal); hooks on the key update. */
+export function addRecent<T>(key: string, v: T, max = 20, same: (a: T, b: T) => boolean = (a, b) => JSON.stringify(a) === JSON.stringify(b)): void {
+  write(key, [v, ...read<T>(key).filter((x) => !same(x, v))].slice(0, max))
+}
+
 /**
  * A most-recent-first list kept in localStorage (search terms, folders, commands).
  * Adding an entry that is already there moves it to the top. Every hook using the same
@@ -37,19 +51,9 @@ export function useRecent<T>(key: string, opts: { max?: number; same?: (a: T, b:
     return () => window.removeEventListener(EVENT, onChange)
   }, [key])
 
-  const write = useCallback(
-    (next: T[]): void => {
-      localStorage.setItem(key, JSON.stringify(next))
-      window.dispatchEvent(new CustomEvent(EVENT, { detail: key }))
-    },
-    [key]
-  )
-  const add = useCallback(
-    (v: T): void => write([v, ...read<T>(key).filter((x) => !sameRef.current(x, v))].slice(0, max)),
-    [key, max, write]
-  )
-  const remove = useCallback((v: T): void => write(read<T>(key).filter((x) => !sameRef.current(x, v))), [key, write])
-  const clear = useCallback((): void => write([]), [write])
+  const add = useCallback((v: T): void => addRecent(key, v, max, sameRef.current), [key, max])
+  const remove = useCallback((v: T): void => write(key, read<T>(key).filter((x) => !sameRef.current(x, v))), [key])
+  const clear = useCallback((): void => write(key, []), [key])
   return { items, add, remove, clear }
 }
 
@@ -71,8 +75,8 @@ export const recentKey = (what: string, serverId: string): string => `serverhub.
 export function HistoryInput(props: {
   value: string
   onChange: (v: string) => void
-  /** Recent entries, newest first. */
-  items: { text: string; hint?: string }[]
+  /** Recent entries, newest first. `fixed`: a suggestion, not history, so it cannot be removed. */
+  items: { text: string; hint?: string; fixed?: boolean }[]
   /** An entry was taken. Defaults to onChange(text). */
   onPick?: (index: number) => void
   onRemove?: (index: number) => void
@@ -198,7 +202,7 @@ export function HistoryInput(props: {
               <div key={x.i} className={`hist-item ${n === hi ? 'active' : ''}`} onMouseEnter={() => setHi(n)} onClick={() => pick(x.i)}>
                 <span className="hist-text mono">{x.text}</span>
                 {x.hint && <span className="hist-hint muted">{x.hint}</span>}
-                {props.onRemove && (
+                {props.onRemove && !x.fixed && (
                   <button
                     type="button"
                     className="hist-x"

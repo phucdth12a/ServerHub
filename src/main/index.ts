@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, Menu, powerMonitor, session, shell } from '
 import { join } from 'node:path'
 import type { BusySummary } from '../shared/types'
 import { stopAllWatches } from './edit'
+import { stopAllLogs } from './termlog'
 import { busySummary, registerIpc } from './ipc'
 import { startBackupScheduler } from './backup'
 import { flush as flushMetrics, startMetrics } from './metrics'
@@ -119,6 +120,7 @@ app.on('before-quit', () => {
 })
 app.on('will-quit', () => {
   stopAllWatches()
+  stopAllLogs()
   flushMetrics()
 })
 

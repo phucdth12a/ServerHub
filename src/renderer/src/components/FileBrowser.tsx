@@ -12,6 +12,7 @@ import { DiffView, EnvEditorModal, FindModal, IMAGE_RE, ImagePreviewModal, isEnv
 import { SyncBar, SyncModal } from './SyncModal'
 import { PathBar, posixCrumbs } from './PathBar'
 import { Icon } from '../icons'
+import { HistoryInput, recentKey, useRecent } from './HistoryInput'
 
 const TEXT_LIMIT = 5 * 1024 * 1024
 const SPLIT_KEY = 'serverhub.localPane'
@@ -58,6 +59,8 @@ export function FileBrowser(props: {
   const [transfers, setTransfers] = useState<Record<string, Transfer>>({})
   const [afterUpload, setAfterUpload] = useState<string | null>(null)
   const [runOpen, setRunOpen] = useState(false)
+  /** Run command opened with a command filled in (pm2 on an ecosystem file…); `auto` runs it at once. */
+  const [runPreset, setRunPreset] = useState<{ command: string; cwd: string; auto: boolean } | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [showLocal, setShowLocal] = useState(() => localStorage.getItem(SPLIT_KEY) !== '0')
   const [localRefresh, setLocalRefresh] = useState(0)
@@ -455,6 +458,11 @@ export function FileBrowser(props: {
     const one = list.length === 1 ? list[0] : undefined
     const file = one?.type === 'file' ? one : undefined
     const dir = one?.type === 'dir' ? one : undefined
+    const fileDir = file ? parentPath(file.path) : path
+    const quoted = file ? shq(file.name) : ''
+    const eco = file && ECOSYSTEM_RE.test(file.name)
+    const script = file && !eco && SCRIPT_RE.test(file.name)
+    const pm2Run = (command: string, auto = true) => () => setRunPreset({ command, cwd: fileDir, auto })
     menu(ev, [
       one && { label: dir ? t('Open') : t('Open / edit'), shortcut: fmtKey('Enter'), onClick: () => open(one) },
       file && { label: t('Open in editor'), shortcut: fmtKey('Mod+E'), onClick: () => openExternal(file) },
@@ -462,6 +470,12 @@ export function FileBrowser(props: {
       dir && { label: t('Search logs in folder'), onClick: () => props.onOpenLog(dir.path, true) },
       dir && { label: t('Terminal here'), onClick: () => props.onOpenTerminal(dir.path) },
       dir && { label: bookmarks.includes(dir.path) ? t('Remove bookmark') : t('Bookmark'), onClick: () => toggleBookmark(dir.path) },
+      (eco || script) && '-',
+      eco && { label: t('PM2: start the apps of this file'), onClick: pm2Run(`pm2 start ${quoted}`) },
+      eco && { label: t('PM2: start with --env production'), onClick: pm2Run(`pm2 start ${quoted} --env production`) },
+      eco && { label: t('PM2: reload the apps of this file'), onClick: pm2Run(`pm2 reload ${quoted} --update-env`) },
+      eco && { label: t('PM2: other command…'), onClick: pm2Run(`pm2 restart ${quoted}`, false) },
+      script && { label: t('Start with PM2…'), onClick: pm2Run(`pm2 start ${quoted} --name ${shq(file.name.replace(/\.[^.]+$/, ''))}`, false) },
       '-',
       { label: showLocal ? t('Download to local') : t('Download'), shortcut: fmtKey('Mod+D'), onClick: () => downloadHere(list) },
       { label: list.length > 1 ? t('Copy paths') : t('Copy path'), shortcut: fmtKey('Mod+Shift+C'), onClick: () => copyText(list.map((x) => x.path).join('\n')) },
@@ -814,6 +828,16 @@ export function FileBrowser(props: {
         />
       )}
       {runOpen && <RunCommandModal sid={sid} serverId={props.serverId} cwd={path} onClose={() => (setRunOpen(false), load(path))} />}
+      {runPreset && (
+        <RunCommandModal
+          sid={sid}
+          serverId={props.serverId}
+          cwd={runPreset.cwd}
+          initial={runPreset.command}
+          autoRun={runPreset.auto}
+          onClose={() => (setRunPreset(null), load(path))}
+        />
+      )}
       {permsFor && permsFor.length > 0 && <PermissionsModal sid={sid} entries={permsFor} onClose={() => setPermsFor(null)} onDone={() => load(path)} />}
       {findOpen && <FindModal sid={sid} serverId={props.serverId} dir={path} onClose={() => setFindOpen(false)} onGo={(dir, select) => load(dir, select)} onOpenAt={(p, line) => void openAt(p, line)} />}
       {preview && <ImagePreviewModal sid={sid} entry={preview} onClose={() => setPreview(null)} onDownload={() => downloadHere([preview])} />}
@@ -946,7 +970,14 @@ function EditorModal(props: {
   )
 }
 
-export function RunCommandModal(props: { sid: string; serverId: string; cwd?: string; initial?: string; onClose: () => void }): React.JSX.Element {
+/** pm2 ecosystem / process files: right-click offers to start or reload their apps. */
+const ECOSYSTEM_RE = /^((ecosystem|pm2)[\w.-]*\.(c?js|mjs|json|ya?ml)|process\.json)$/i
+/** Scripts pm2 can start directly. */
+const SCRIPT_RE = /\.(c?js|mjs|ts|py|sh)$/i
+/** Quote a file name for the shell when needed. */
+const shq = (s: string): string => (/^[\w.@:/=+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`)
+
+export function RunCommandModal(props: { sid: string; serverId: string; cwd?: string; initial?: string; autoRun?: boolean; onClose: () => void }): React.JSX.Element {
   const t = useT()
   const { ask, toast } = useUi()
   const scope = useContext(ServerScope)
@@ -957,6 +988,14 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [shared, setShared] = useState<Snippet[]>([])
   const vars = useCommandVars()
+  // Commands run from this box, per server (templates, so {{blanks}} are asked again).
+  const recent = useRecent<string>(recentKey('cmd', props.serverId), { max: 50 })
+  // The terminal's typed lines too, below them, so a command tried there can be run from here.
+  const typed = useRecent<string>(recentKey('term', props.serverId), { max: 300 })
+  const histItems = [
+    ...recent.items.map((text) => ({ text })),
+    ...typed.items.filter((c) => !recent.items.includes(c)).slice(0, 50).map((text) => ({ text, hint: t('terminal'), fixed: true }))
+  ]
 
   useEffect(() => {
     api.servers.list().then((all) => setSnippets(all.find((s) => s.id === props.serverId)?.snippets ?? []))
@@ -985,6 +1024,16 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
     toast(t('Command saved for all servers'), 'success')
   }
 
+  // Opened to run one command (e.g. from a file's menu): run it right away, once.
+  const autoRan = useRef(false)
+  useEffect(() => {
+    if (props.autoRun && props.initial && !autoRan.current) {
+      autoRan.current = true
+      void run(props.initial)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const run = async (template = cmd): Promise<void> => {
     if (!template.trim()) return
     // {{name}} blanks in a saved command are asked for first; the box keeps the template.
@@ -995,6 +1044,7 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
       if (!ok) return
     }
     setCmd(template)
+    recent.add(template.trim())
     setRunning(true)
     setErr('')
     setResult(null)
@@ -1041,12 +1091,15 @@ export function RunCommandModal(props: { sid: string; serverId: string; cwd?: st
         </div>
       )}
       <div className="input-row">
-        <input
-          className="input mono"
+        <HistoryInput
+          className="input mono run-cmd-input"
           autoFocus
           value={cmd}
-          placeholder={t("npm ci --omit=dev && pm2 reload ecosystem.config.js")}
-          onChange={(e) => setCmd(e.target.value)}
+          placeholder={t('npm ci --omit=dev && pm2 reload ecosystem.config.js (↓ for recent)')}
+          onChange={setCmd}
+          items={histItems}
+          onRemove={(i) => recent.remove(histItems[i].text)}
+          onClear={recent.clear}
           onKeyDown={(e) => e.key === 'Enter' && run()}
         />
         <button className="btn" onClick={saveCurrent} disabled={!cmd.trim()} title={t("Save this command for this server")}>

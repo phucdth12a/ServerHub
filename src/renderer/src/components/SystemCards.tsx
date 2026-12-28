@@ -32,7 +32,7 @@ export function MetricsHistory({ serverId, active }: { serverId: string; active:
     if (!active) return
     let stop = false
     const load = (): void => {
-      api.metrics.history(serverId, Date.now() - range).then((p) => !stop && setPoints(p))
+      api.metrics.history(serverId, range).then((p) => !stop && setPoints(p))
     }
     load()
     const tt = setInterval(load, 60_000)

@@ -3007,3 +3007,148 @@ kbd {
 .find-dir .hist-input {
   flex: 1;
 }
+
+/* ---------- terminal: typed command history */
+.term-hist {
+  width: min(520px, 80vw);
+  max-height: none;
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.term-hist > .input {
+  width: 100%;
+}
+.term-hist .hist-list {
+  max-height: 320px;
+}
+.term-hist .hist-item .hist-x {
+  visibility: hidden;
+}
+.term-hist .hist-item.active .hist-x {
+  visibility: visible;
+}
+.term-hist .hist-x:hover {
+  color: var(--text);
+}
+.term-hist .hist-x:last-child:hover {
+  color: var(--bad);
+}
+.input-row .hist-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- pm2: reboot / log checks, per-app charts */
+.pm2-hints {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.pm2-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn, #e0a43b);
+  border-radius: 6px;
+  background: var(--bg-2);
+  font-size: 12.5px;
+}
+.pm2-hint > svg {
+  flex: none;
+  color: var(--warn, #e0a43b);
+}
+.pm2-hint-text {
+  flex: 1;
+  min-width: 0;
+}
+.pm2-hint-text .mono {
+  word-break: break-word;
+}
+.mem-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.spark {
+  opacity: 0.85;
+}
+.app-chart {
+  margin: 4px 0 10px;
+  max-width: 820px;
+}
+.app-chart .metrics-chart svg {
+  height: 110px;
+}
+
+/* ---------- terminal: typing in both, recording */
+.btn.btn-warn {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  border-color: var(--warn);
+  color: var(--text);
+}
+.term-body.broadcast .term-wrap {
+  outline: 1px solid var(--warn);
+  outline-offset: -1px;
+}
+.rec-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bad);
+  margin-right: 5px;
+  vertical-align: 0;
+}
+.rec-dot.off {
+  background: var(--muted);
+}
+.btn-rec .rec-dot {
+  animation: rec-blink 1.2s ease-in-out infinite;
+}
+@keyframes rec-blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+.term-wrap {
+  position: relative;
+}
+.term-rec {
+  position: absolute;
+  bottom: 4px;
+  right: 14px;
+  z-index: 4;
+  font: 600 10px var(--mono);
+  letter-spacing: 0.08em;
+  color: var(--bad);
+  pointer-events: none;
+}
+
+/* ---------- services: SSH keys */
+.section-title {
+  margin: 20px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.key-current {
+  margin-left: 8px;
+}
+.input-row > select.input {
+  flex: 1;
+  min-width: 0;
+}
+.ssh-key-paste {
+  margin-top: 8px;
+  align-items: flex-start;
+}
+.ssh-key-paste textarea {
+  flex: 1;
+  resize: vertical;
+  font-size: 12px;
+}

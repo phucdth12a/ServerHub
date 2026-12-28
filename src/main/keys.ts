@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto'
 import { existsSync, promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { utils } from 'ssh2'
-import type { ConnectionTest, KeySetupResult, LocalKey } from '../shared/types'
+import type { AuthorizedKey, ConnectionTest, KeySetupResult, LocalKey } from '../shared/types'
 import * as ssh from './ssh'
 import { store } from './store'
 
@@ -111,4 +112,121 @@ export async function setupKeyLogin(serverId: string, keyPath: string, passphras
   })
   store.logActivity({ serverId, action: 'switch to key login', detail: keyPath, ok: true })
   return { ok: true, installed: true, test }
+}
+
+// ---------------------------------------------------------------- ~/.ssh/authorized_keys on a server
+
+const KEY_TYPE = /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)$/
+
+/** `ssh-keygen -l` style fingerprint of a key's base64 body. */
+function fingerprint(base64: string): string {
+  return 'SHA256:' + createHash('sha256').update(Buffer.from(base64, 'base64')).digest('base64').replace(/=+$/, '')
+}
+
+/** Split a line into options, type, key and comment. Options may hold quoted spaces: from="a b". */
+function parseLine(line: string): { options: string; type: string; body: string; comment: string } | null {
+  const t = line.trim()
+  if (!t || t.startsWith('#')) return null
+  const tokens = t.match(/(?:[^\s"]+|"[^"]*")+/g) ?? []
+  const at = tokens.findIndex((x) => KEY_TYPE.test(x))
+  if (at < 0 || !tokens[at + 1]) return null
+  return { options: tokens.slice(0, at).join(' '), type: tokens[at], body: tokens[at + 1], comment: tokens.slice(at + 2).join(' ') }
+}
+
+/** The public key body (base64) ServerHub logs in with on this server, if it uses a key it can read. */
+async function currentKeyBody(serverId: string): Promise<string | null> {
+  const s = store.getWithSecrets(serverId)
+  if (!s || s.authType !== 'key') return null
+  try {
+    const raw = s.keyText?.trim() ? s.keyText : s.privateKeyPath ? await fsp.readFile(s.privateKeyPath) : null
+    if (!raw) return null
+    const parsed = utils.parseKey(raw, s.secret || undefined)
+    if (parsed instanceof Error) return null
+    return (Array.isArray(parsed) ? parsed[0] : parsed).getPublicSSH().toString('base64')
+  } catch {
+    return null
+  }
+}
+
+const AK_BEGIN = '@@SERVERHUB-AK-BEGIN\n'
+const AK_END = '\n@@SERVERHUB-AK-END'
+
+/**
+ * The file's exact text. Commands run in a login shell that may print banners first, so the
+ * content is taken from between two markers; it is written back later and must hold nothing else.
+ */
+async function readAuthorized(sid: string): Promise<string> {
+  const r = await ssh.exec(sid, `f=~/.ssh/authorized_keys; [ -f "$f" ] || exit 0; printf '%s' ${ssh.q(AK_BEGIN)}; cat "$f" || exit 1; printf '%s\\n' ${ssh.q(AK_END)}`)
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot read ~/.ssh/authorized_keys (exit ${r.code})`)
+  const a = r.stdout.indexOf(AK_BEGIN)
+  if (a < 0) return '' // no file
+  const b = r.stdout.lastIndexOf(AK_END)
+  if (b < a) throw new Error('Could not read ~/.ssh/authorized_keys')
+  return r.stdout.slice(a + AK_BEGIN.length, b)
+}
+
+export async function listAuthorizedKeys(sid: string): Promise<AuthorizedKey[]> {
+  const [text, mine] = await Promise.all([readAuthorized(sid), currentKeyBody(ssh.sessionServerId(sid))])
+  const out: AuthorizedKey[] = []
+  for (const line of text.split('\n')) {
+    const k = parseLine(line)
+    if (!k) continue
+    out.push({ type: k.type, fingerprint: fingerprint(k.body), comment: k.comment, options: k.options, current: k.body === mine })
+  }
+  return out
+}
+
+/** Add a public key line ("ssh-ed25519 AAAA… comment"). Resolves false when it was there already. */
+export async function addAuthorizedKey(sid: string, line: string): Promise<boolean> {
+  const k = parseLine(line.replace(/\s+/g, ' '))
+  if (!k) throw new Error('Not an SSH public key. Paste one line such as "ssh-ed25519 AAAA… name@laptop" (the .pub file).')
+  const parsed = utils.parseKey(`${k.type} ${k.body}`)
+  if (parsed instanceof Error) throw new Error(`Not a valid public key: ${parsed.message}`)
+  const clean = [k.options, k.type, k.body, k.comment].filter(Boolean).join(' ')
+  const script = [
+    'umask 077',
+    'mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys || exit 1',
+    'chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys',
+    `if grep -qF ${ssh.q(k.body)} ~/.ssh/authorized_keys; then echo ALREADY; exit 0; fi`,
+    '[ -s ~/.ssh/authorized_keys ] && [ -n "$(tail -c1 ~/.ssh/authorized_keys)" ] && echo >> ~/.ssh/authorized_keys',
+    `printf '%s\\n' ${ssh.q(clean)} >> ~/.ssh/authorized_keys && echo ADDED`
+  ].join('\n')
+  const r = await ssh.exec(sid, script)
+  if (!/ADDED|ALREADY/.test(r.stdout)) throw new Error((r.stderr || r.stdout).trim() || `Could not write ~/.ssh/authorized_keys (exit ${r.code})`)
+  return r.stdout.includes('ADDED')
+}
+
+/**
+ * Remove the lines of the key with this fingerprint. A copy of the old file is kept as
+ * ~/.ssh/authorized_keys.serverhub-bak. The file is rewritten in place so its owner, mode and
+ * SELinux label stay as they were.
+ */
+export async function removeAuthorizedKey(sid: string, fp: string): Promise<void> {
+  const before = await readAuthorized(sid)
+  const lines = before.split('\n')
+  const keep = lines.filter((l) => {
+    const k = parseLine(l)
+    return !k || fingerprint(k.body) !== fp
+  })
+  if (keep.length === lines.length) throw new Error('That key is no longer in the file')
+  const next = keep.join('\n').replace(/\n*$/, '\n')
+  const sum = createHash('sha256').update(before).digest('hex')
+  // Refuse if the file changed since it was read (someone else edited it meanwhile).
+  const script = [
+    'f=~/.ssh/authorized_keys',
+    `now=$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f" 2>/dev/null) | cut -d' ' -f1)`,
+    `[ -z "$now" ] || [ "$now" = ${ssh.q(sum)} ] || { echo "CHANGED"; exit 3; }`,
+    'cp -p "$f" "$f.serverhub-bak" || exit 1',
+    'cat > "$f" && echo WRITTEN'
+  ].join('\n')
+  const r = await ssh.exec(sid, script, { input: next })
+  if (r.stdout.includes('CHANGED')) throw new Error('~/.ssh/authorized_keys changed on the server meanwhile. Refresh and try again.')
+  if (!r.stdout.includes('WRITTEN')) throw new Error(r.stderr.trim() || `Could not write ~/.ssh/authorized_keys (exit ${r.code})`)
+}
+
+/** Add the public half of one of this computer's keys (as listed by listLocalKeys). */
+export async function authorizeLocalKey(sid: string, keyPath: string): Promise<boolean> {
+  // Only keys from the list: the page must not make us read any file it names.
+  if (!(await listLocalKeys()).some((k) => k.path === keyPath)) throw new Error('Unknown key')
+  return addAuthorizedKey(sid, await fsp.readFile(`${keyPath}.pub`, 'utf8'))
 }

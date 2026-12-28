@@ -5,8 +5,9 @@ import { DEFAULT_PLAN, describe, expand, nextRuns, parseCrontab, planOf, planSch
 import { Modal, Spinner, useUi } from '../ui'
 import { useT } from '../i18n'
 import { Icon } from '../icons'
+import { SshKeysPanel } from './SshKeysPanel'
 
-type Mode = 'systemd' | 'docker' | 'cron' | 'ports' | 'processes' | 'firewall'
+type Mode = 'systemd' | 'docker' | 'cron' | 'ports' | 'processes' | 'firewall' | 'keys'
 const MODE_KEY = 'serverhub.servicesMode'
 
 /** systemd services, Docker containers / compose projects, the user's crontab, listening ports and processes. */
@@ -39,6 +40,9 @@ export function ServicesPanel({ sid, serverId, active }: { sid: string; serverId
           <button className={mode === 'firewall' ? 'active' : ''} onClick={() => pick('firewall')}>
             {t('Firewall')}
           </button>
+          <button className={mode === 'keys' ? 'active' : ''} onClick={() => pick('keys')}>
+            {t('SSH keys')}
+          </button>
         </div>
       </div>
       {mode === 'systemd' && <Systemd sid={sid} />}
@@ -47,6 +51,7 @@ export function ServicesPanel({ sid, serverId, active }: { sid: string; serverId
       {mode === 'ports' && <Ports sid={sid} serverId={serverId} />}
       {mode === 'processes' && <Processes sid={sid} active={active} />}
       {mode === 'firewall' && <Firewall sid={sid} />}
+      {mode === 'keys' && <SshKeysPanel sid={sid} />}
     </div>
   )
 }
